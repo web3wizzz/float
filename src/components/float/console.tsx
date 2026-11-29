@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createConfig, http, useAccount, useConnect, usePublicClient, useSwitchChain, useWalletClient, WagmiProvider } from "wagmi";
@@ -26,7 +26,6 @@ import {
   revokeAgent,
   setGlobalPaused,
   setPaused,
-  spentInWindow,
   withdraw,
   type Agent,
   type FeedItem,
@@ -34,7 +33,9 @@ import {
   type Result,
 } from "@/lib/float/ledger";
 import { describeAction, parseUtterance, type AgentAction } from "@/lib/float/parse";
-import type { ConsoleTab } from "@/lib/float/tabs";
+import { dailyUsage } from "@/lib/float/daily";
+import { demoLedger } from "@/lib/float/demo";
+import type { ConsoleTab, LedgerMode } from "@/lib/float/tabs";
 import {
   createScheduleOnVault,
   depositToVault,
@@ -50,11 +51,11 @@ import {
   type TxResult,
 } from "../../../packages/sdk/src/vault.ts";
 import { fieldClass, formatClock, formatDay, money, NAV } from "./format";
-import { Btn, Empty, Field, Mark, NavLink, Rule, Sheet } from "./ui";
+import { Btn, DailyGauge, Empty, Field, Mark, NavLink, Rule, Sheet } from "./ui";
 
 type Role = "owner" | "agent" | "payee" | "arbiter";
-type Mode = "simulation" | "live";
 type Confirm = "revoke" | "reset" | null;
+type StoreSlot = "sim" | "demo";
 
 interface Receipt {
   id: number;
@@ -72,7 +73,8 @@ const wagmiConfig = createConfig({
   ssr: true,
 });
 
-const KEY = "float-ledger-v1";
+const SIM_KEY = "float-ledger-v1";
+const DEMO_KEY = "float-ledger-demo-v1";
 
 function loadLedger(raw: string | null): Ledger {
   if (!raw) return freshLedger();
@@ -100,7 +102,7 @@ function agentState(agent: Agent, globalPaused: boolean, clock: number | null): 
   return "Can spend";
 }
 
-export function Console({ tab }: { tab: ConsoleTab }) {
+export function Console({ tab, mode }: { tab: ConsoleTab; mode: LedgerMode }) {
   const navigate = useNavigate();
   const [ledger, setLedger] = useState<Ledger>(freshLedger);
   const [ready, setReady] = useState(false);
@@ -118,7 +120,7 @@ export function Console({ tab }: { tab: ConsoleTab }) {
   const [schedAmt, setSchedAmt] = useState("5");
   const [schedEvery, setSchedEvery] = useState(String(HOUR_MS));
   const [lastProof, setLastProof] = useState<string | null>(null);
-  const [mode, setMode] = useState<Mode>("simulation");
+  const [slot, setSlot] = useState<StoreSlot>("sim");
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [busy, setBusy] = useState(false);
   const [busyTitle, setBusyTitle] = useState<string | null>(null);
@@ -130,26 +132,35 @@ export function Console({ tab }: { tab: ConsoleTab }) {
   const { data: walletClient } = useWalletClient({ chainId: aevumTestnet.id });
 
   const live = mode === "live";
+  const demo = mode === "demo";
 
   function go(next: ConsoleTab) {
-    void navigate({ to: "/", search: { tab: next } });
+    void navigate({ to: "/", search: { tab: next, mode } });
   }
 
-  useEffect(() => {
-    setLedger(loadLedger(localStorage.getItem(KEY)));
+  function setMode(next: LedgerMode) {
+    void navigate({ to: "/", search: { tab, mode: next } });
+  }
+
+  useLayoutEffect(() => {
+    const nextSlot: StoreSlot = mode === "demo" ? "demo" : "sim";
+    const raw = localStorage.getItem(nextSlot === "demo" ? DEMO_KEY : SIM_KEY);
+    const next = nextSlot === "demo" && raw == null ? demoLedger(Date.now()) : loadLedger(raw);
+    setSlot(nextSlot);
+    setLedger(next);
     setNow(Date.now());
     setReady(true);
-  }, []);
+  }, [mode]);
 
   useEffect(() => {
     if (!ready) return;
-    localStorage.setItem(KEY, JSON.stringify(ledger));
-  }, [ledger, ready]);
+    localStorage.setItem(slot === "demo" ? DEMO_KEY : SIM_KEY, JSON.stringify(ledger));
+  }, [ledger, ready, slot]);
 
   const clock = now == null ? null : now + ledger.offsetMs;
   const agent = ledger.agents.find((a) => a.active) ?? ledger.agents[0];
-  const spent = agent && clock != null ? spentInWindow(agent, clock) : 0;
-  const left = agent ? Math.max(0, agent.dailyLimit - spent) : 0;
+  const usage = agent && clock != null ? dailyUsage(agent, ledger.schedules, clock) : null;
+  const left = usage?.remaining ?? (agent ? agent.dailyLimit : 0);
 
   function at(): number {
     return (now ?? Date.now()) + ledger.offsetMs;
@@ -444,9 +455,11 @@ export function Console({ tab }: { tab: ConsoleTab }) {
 
   const modeCopy = live
     ? configured
-      ? `Live on Aevum, chain ${chainId}. Each action is simulated, then sent. A blocked action shows the contract revert.`
-      : `Live on Aevum, chain ${chainId}. The vault address is empty, so sends stop before a transaction.`
-    : "Simulation. This ledger stays on this device. It is not a transaction on Aevum.";
+      ? `Live on Aevum, chain ${chainId}. Each action is simulated, then sent. A blocked action shows the contract revert. The demo scene is not read.`
+      : `Live on Aevum, chain ${chainId}. The vault address is empty, so sends stop before a transaction. The demo scene is not read.`
+    : demo
+      ? "Demo scene. These balances, agents, schedules, and invoices stay in this browser. They are not Aevum, and a connected wallet does not read them."
+      : "Simulation. This ledger stays on this device. It is not a transaction on Aevum.";
 
   return (
     <div className="relative min-h-screen bg-abyss text-foam lg:grid lg:grid-cols-[15.5rem_minmax(0,1fr)]">
@@ -456,12 +469,12 @@ export function Console({ tab }: { tab: ConsoleTab }) {
       <aside className="sticky top-0 hidden h-screen flex-col overflow-y-auto border-r border-line bg-panel px-4 py-5 lg:flex">
         <Brand />
         <div className="mt-6">
-          <ModeSwitch live={live} onChange={setMode} />
+          <ModeSwitch mode={mode} onChange={setMode} />
         </div>
         <RoleSelect role={role} onChange={setRole} />
         <p className="num mt-3 text-xs text-mist">{clock == null ? "—" : formatClock(clock)}</p>
         {!live && ledger.offsetMs !== 0 ? (
-          <p className="text-xs text-signal">Simulation clock plus {Math.round(ledger.offsetMs / HOUR_MS)} hours</p>
+          <p className="text-xs text-signal">{demo ? "Demo" : "Simulation"} clock plus {Math.round(ledger.offsetMs / HOUR_MS)} hours</p>
         ) : null}
         <nav className="mt-6 flex flex-col gap-1" aria-label="Sections">
           {NAV.map((item) => (
@@ -497,7 +510,7 @@ export function Console({ tab }: { tab: ConsoleTab }) {
             />
           </div>
           <div className="mt-3 grid grid-cols-[minmax(0,1fr)_8.5rem] gap-2">
-            <ModeSwitch live={live} onChange={setMode} />
+            <ModeSwitch mode={mode} onChange={setMode} compact />
             <RoleSelect role={role} onChange={setRole} compact />
           </div>
         </header>
@@ -531,12 +544,11 @@ export function Console({ tab }: { tab: ConsoleTab }) {
               <HomeSheet
                 ledger={ledger}
                 live={live}
+                demo={demo}
                 isConnected={isConnected}
                 wallet={wallet}
                 walletChain={walletChain}
                 agent={agent}
-                spent={spent}
-                left={left}
                 clock={clock}
                 steps={steps}
                 nextId={nextStep?.id}
@@ -565,11 +577,20 @@ export function Console({ tab }: { tab: ConsoleTab }) {
                 confirming={confirming}
                 onConfirm={setConfirming}
                 onReset={() => {
-                  localStorage.removeItem(KEY);
-                  setLedger(freshLedger());
+                  if (demo) {
+                    const next = demoLedger(Date.now());
+                    localStorage.setItem(DEMO_KEY, JSON.stringify(next));
+                    setSlot("demo");
+                    setLedger(next);
+                    setNote("Demo scene restored. The recording ledger is funded again. Chain config is unchanged.");
+                  } else {
+                    localStorage.removeItem(SIM_KEY);
+                    setSlot("sim");
+                    setLedger(freshLedger());
+                    setNote("Sandbox reset. Chain config is unchanged.");
+                  }
                   setPending(null);
                   setLastProof(null);
-                  setNote("Sandbox reset. Chain config is unchanged.");
                 }}
                 utterance={utterance}
                 setUtterance={setUtterance}
@@ -652,6 +673,7 @@ export function Console({ tab }: { tab: ConsoleTab }) {
             ) : tab === "agents" ? (
               <AgentsSheet
                 agent={agent}
+                schedules={ledger.schedules}
                 perTx={perTx}
                 setPerTx={setPerTx}
                 daily={daily}
@@ -663,8 +685,6 @@ export function Console({ tab }: { tab: ConsoleTab }) {
                 live={live}
                 ready={ready}
                 busy={busy}
-                spent={spent}
-                left={left}
                 clock={clock}
                 globalPaused={ledger.globalPaused}
                 confirming={confirming}
@@ -696,7 +716,7 @@ export function Console({ tab }: { tab: ConsoleTab }) {
 
 function Brand({ compact = false }: { compact?: boolean }) {
   return (
-    <Link to="/" search={{ tab: "home" }} className="flex min-w-0 items-center gap-3">
+    <Link to="/" search={(prev) => ({ tab: "home", mode: prev.mode ?? "simulation" })} className="flex min-w-0 items-center gap-3">
       <Mark className="size-10 shrink-0" />
       <span className="min-w-0">
         <span className="block text-[15px] font-semibold tracking-tight text-foam" translate="no">
@@ -710,25 +730,34 @@ function Brand({ compact = false }: { compact?: boolean }) {
   );
 }
 
-function ModeSwitch({ live, onChange }: { live: boolean; onChange: (mode: Mode) => void }) {
+function ModeSwitch({
+  mode,
+  onChange,
+  compact = false,
+}: {
+  mode: LedgerMode;
+  onChange: (mode: LedgerMode) => void;
+  compact?: boolean;
+}) {
+  const options: { id: LedgerMode; label: string; short: string }[] = [
+    { id: "simulation", label: "Simulation", short: "Sim" },
+    { id: "demo", label: "Demo", short: "Demo" },
+    { id: "live", label: "Live", short: "Live" },
+  ];
   return (
-    <div role="group" aria-label="Ledger mode" className="grid grid-cols-2 gap-1 rounded-md border border-line p-1">
-      <button
-        type="button"
-        aria-pressed={!live}
-        onClick={() => onChange("simulation")}
-        className={`pressable min-h-11 rounded-[4px] px-2 text-sm font-medium ${!live ? "bg-signal text-signal-ink" : "text-mist"}`}
-      >
-        Simulation
-      </button>
-      <button
-        type="button"
-        aria-pressed={live}
-        onClick={() => onChange("live")}
-        className={`pressable min-h-11 rounded-[4px] px-2 text-sm font-medium ${live ? "bg-signal text-signal-ink" : "text-mist"}`}
-      >
-        Live
-      </button>
+    <div role="group" aria-label="Ledger mode" className={compact ? "grid grid-cols-3 gap-1 rounded-md border border-line p-1" : "grid gap-1"}>
+      {options.map((option) => (
+        <button
+          key={option.id}
+          type="button"
+          aria-pressed={mode === option.id}
+          aria-label={option.label}
+          onClick={() => onChange(option.id)}
+          className={`pressable min-h-11 rounded-md px-3 text-sm font-medium ${compact ? "px-1" : "text-left"} ${mode === option.id ? "bg-signal text-signal-ink" : compact ? "text-mist" : "border border-line text-mist"}`}
+        >
+          {compact ? option.short : option.label}
+        </button>
+      ))}
     </div>
   );
 }
@@ -830,12 +859,11 @@ function SkeletonSheet() {
 function HomeSheet(props: {
   ledger: Ledger;
   live: boolean;
+  demo: boolean;
   isConnected: boolean;
   wallet?: string;
   walletChain?: number;
   agent: Agent | undefined;
-  spent: number;
-  left: number;
   clock: number | null;
   steps: { id: string; label: string; detail: string; done: boolean; run: () => void }[];
   nextId?: string;
@@ -846,12 +874,14 @@ function HomeSheet(props: {
   onRevoke: () => void;
   onTryCap: () => void;
 }) {
-  const { ledger, live, isConnected, wallet, walletChain, agent } = props;
-  const walletLine = live
-    ? isConnected
-      ? `Wallet ${shortAddr(wallet ?? "")}, chain ${walletChain ?? "unknown"}. This figure is the sandbox ledger, not the contract balance.`
-      : "No wallet connected. This figure is the sandbox ledger, not the contract balance."
-    : "Sandbox ledger on this device.";
+  const { ledger, live, demo, isConnected, wallet, walletChain, agent } = props;
+  const walletLine = demo
+    ? "Demo scene on this device. These figures are not an Aevum balance."
+    : live
+      ? isConnected
+        ? `Wallet ${shortAddr(wallet ?? "")}, chain ${walletChain ?? "unknown"}. This figure is the sandbox ledger, not the contract balance.`
+        : "No wallet connected. This figure is the sandbox ledger, not the contract balance."
+      : "Sandbox ledger on this device.";
 
   return (
     <Sheet>
@@ -875,8 +905,6 @@ function HomeSheet(props: {
       <Rule title="Mandate">
         <Mandate
           agent={agent}
-          spent={props.spent}
-          left={props.left}
           clock={props.clock}
           globalPaused={ledger.globalPaused}
           busy={props.busy}
@@ -885,6 +913,7 @@ function HomeSheet(props: {
           onPauseAgent={props.onPauseAgent}
           onRevoke={props.onRevoke}
           onTryCap={props.onTryCap}
+          schedules={ledger.schedules}
           invite
         />
       </Rule>
@@ -944,8 +973,6 @@ function HomeSheet(props: {
 
 function Mandate({
   agent,
-  spent,
-  left,
   clock,
   globalPaused,
   busy,
@@ -954,12 +981,12 @@ function Mandate({
   onPauseAgent,
   onRevoke,
   onTryCap,
+  schedules,
   ledgerPaused,
   invite = false,
 }: {
   agent: Agent | undefined;
-  spent: number;
-  left: number;
+  schedules: Ledger["schedules"];
   clock: number | null;
   globalPaused?: boolean;
   ledgerPaused?: boolean;
@@ -979,16 +1006,15 @@ function Mandate({
           Approve payables-1 with a per-transaction cap, a daily limit, and an allowlist. Pause or revoke that right whenever you want the key to stop.
         </Empty>
         {invite ? (
-          <Link to="/" search={{ tab: "agents" }} className="pressable btn-slip mt-3 inline-flex min-h-11 items-center rounded-md border border-line-slip px-4 text-sm font-medium text-ink">
+          <Link to="/" search={(prev) => ({ tab: "agents", mode: prev.mode ?? "simulation" })} className="pressable btn-slip mt-3 inline-flex min-h-11 items-center rounded-md border border-line-slip px-4 text-sm font-medium text-ink">
             Approve an agent
           </Link>
         ) : null}
       </div>
     );
   }
-  const ratio = agent.dailyLimit === 0 ? 0 : Math.min(1, spent / agent.dailyLimit);
-  const capAt = agent.dailyLimit === 0 ? 0 : Math.min(1, agent.perTxLimit / agent.dailyLimit);
   const expired = agent.expiry !== 0 && clock != null && clock > agent.expiry;
+  const usage = clock == null ? null : dailyUsage(agent, schedules, clock);
   const state = agentState(agent, paused, clock);
   const calm = state === "Can spend";
   return (
@@ -1004,21 +1030,20 @@ function Mandate({
         </div>
         <p className={`text-sm font-medium ${calm ? "text-good-ink" : "text-bad-ink"}`}>{state}</p>
       </div>
-      <p className="num mt-4 text-2xl font-medium text-ink">
-        {money(left)} <span className="text-base font-normal text-slip-muted">left today</span>
-      </p>
-      <div
-        className="relative mt-3 h-2 bg-line-slip"
-        role="progressbar"
-        aria-valuemin={0}
-        aria-valuemax={agent.dailyLimit}
-        aria-valuenow={spent}
-        aria-label="Daily limit used"
-      >
-        <div className="waterline h-full bg-ink" style={{ transform: `scaleX(${ratio})` }} />
-        <span className="absolute top-[-4px] h-4 w-0.5 bg-signal" style={{ left: `${capAt * 100}%` }} aria-hidden="true" />
-      </div>
-      <p className="mt-2 text-xs text-slip-muted">The fill is the rolling day. The mark is one payment, the per-transaction cap.</p>
+      {usage ? (
+        <div className="mt-4">
+          <DailyGauge
+            spent={usage.spent}
+            reserved={usage.reserved}
+            remaining={usage.remaining}
+            limit={usage.limit}
+            cap={agent.perTxLimit}
+            pressure={usage.pressure}
+          />
+        </div>
+      ) : (
+        <p className="mt-4 text-sm text-slip-muted">Waiting for the clock…</p>
+      )}
       <dl className="mt-4 grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
         <div>
           <dt className="text-slip-muted">Per transaction</dt>
@@ -1026,9 +1051,7 @@ function Mandate({
         </div>
         <div>
           <dt className="text-slip-muted">Daily limit</dt>
-          <dd className="num font-medium text-ink">
-            {money(spent)} of {money(agent.dailyLimit)}
-          </dd>
+          <dd className="num font-medium text-ink">{money(agent.dailyLimit)}</dd>
         </div>
         <div>
           <dt className="text-slip-muted">Expiry</dt>
@@ -1384,6 +1407,7 @@ function InvoiceSheet({
 
 function AgentsSheet(props: {
   agent: Agent | undefined;
+  schedules: Ledger["schedules"];
   perTx: string;
   setPerTx: (value: string) => void;
   daily: string;
@@ -1395,8 +1419,6 @@ function AgentsSheet(props: {
   live: boolean;
   ready: boolean;
   busy: boolean;
-  spent: number;
-  left: number;
   clock: number | null;
   globalPaused: boolean;
   confirming: Confirm;
@@ -1454,8 +1476,6 @@ function AgentsSheet(props: {
       <Rule title="Current mandate">
         <Mandate
           agent={props.agent}
-          spent={props.spent}
-          left={props.left}
           clock={props.clock}
           globalPaused={props.globalPaused}
           busy={props.busy}
@@ -1464,6 +1484,7 @@ function AgentsSheet(props: {
           onPauseAgent={props.onPause}
           onRevoke={props.onRevoke}
           onTryCap={props.onTryCap}
+          schedules={props.schedules}
         />
       </Rule>
     </Sheet>
@@ -1522,11 +1543,11 @@ function rel(ts: number, clock: number): string {
   return `${Math.round(hours / 24)}d`;
 }
 
-export function FloatApp({ tab }: { tab: ConsoleTab }) {
+export function FloatApp({ tab, mode }: { tab: ConsoleTab; mode: LedgerMode }) {
   return (
     <WagmiProvider config={wagmiConfig}>
       <QueryClientProvider client={queryClient}>
-        <Console tab={tab} />
+        <Console tab={tab} mode={mode} />
       </QueryClientProvider>
     </WagmiProvider>
   );

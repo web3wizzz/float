@@ -1,7 +1,9 @@
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import type { LucideIcon } from "lucide-react";
+import type { DailyPressure } from "@/lib/float/daily";
 import type { ConsoleTab } from "@/lib/float/tabs";
+import { money } from "./format";
 
 export function Mark({ className = "size-9" }: { className?: string }) {
   return (
@@ -101,7 +103,7 @@ export function NavLink({
     return (
       <Link
         to="/"
-        search={{ tab: id }}
+        search={(prev) => ({ tab: id, mode: prev.mode ?? "simulation" })}
         aria-current={current ? "page" : undefined}
         className={`nav-link flex min-h-11 items-center gap-3 rounded-md px-3 text-sm ${
           current ? "bg-abyss text-foam" : "text-mist"
@@ -115,7 +117,7 @@ export function NavLink({
   return (
     <Link
       to="/"
-      search={{ tab: id }}
+      search={(prev) => ({ tab: id, mode: prev.mode ?? "simulation" })}
       aria-current={current ? "page" : undefined}
       className={`nav-link flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 text-xs ${
         current ? "text-foam" : "text-mist"
@@ -124,6 +126,72 @@ export function NavLink({
       <span className={current ? "text-signal" : ""}>{icon}</span>
       {label}
     </Link>
+  );
+}
+
+const pressureCopy: Record<DailyPressure, string> = {
+  open: "Inside the daily limit.",
+  close: "Close to the daily limit.",
+  full: "The daily limit is used up. New spends wait for the window to roll.",
+};
+
+export function DailyGauge({
+  spent,
+  reserved,
+  remaining,
+  limit,
+  cap,
+  pressure,
+}: {
+  spent: number;
+  reserved: number;
+  remaining: number;
+  limit: number;
+  cap: number;
+  pressure: DailyPressure;
+}) {
+  const claimed = spent + reserved;
+  const scale = Math.max(limit, claimed, 1);
+  const spentPct = (spent / scale) * 100;
+  const reservedPct = (reserved / scale) * 100;
+  const capPct = limit === 0 ? 0 : Math.min(100, (cap / limit) * 100);
+  const tone = pressure === "full" ? "text-bad-ink" : pressure === "close" ? "text-warn-ink" : "text-slip-muted";
+  return (
+    <div>
+      <p className="num text-2xl font-medium text-ink">
+        {money(remaining)} <span className="text-base font-normal text-slip-muted">left today</span>
+      </p>
+      <div
+        className="relative mt-3 h-3 bg-line-slip"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={limit}
+        aria-valuenow={Math.min(claimed, limit)}
+        aria-label={`Daily limit, ${money(spent)} spent, ${money(reserved)} reserved, ${money(remaining)} remaining`}
+      >
+        <div className="absolute inset-y-0 left-0 bg-ink" style={{ width: `${spentPct}%` }} />
+        <div className="absolute inset-y-0 bg-ink/35" style={{ left: `${spentPct}%`, width: `${reservedPct}%` }} />
+        <span className="absolute -top-1.5 h-6 w-0.5 bg-signal" style={{ left: `${capPct}%` }} aria-hidden="true" />
+      </div>
+      <dl className="mt-3 grid grid-cols-3 gap-3 text-sm">
+        <div>
+          <dt className="text-slip-muted">Spent</dt>
+          <dd className="num font-medium text-ink">{money(spent)}</dd>
+        </div>
+        <div>
+          <dt className="text-slip-muted">Reserved</dt>
+          <dd className="num font-medium text-ink">{money(reserved)}</dd>
+        </div>
+        <div>
+          <dt className="text-slip-muted">Remaining</dt>
+          <dd className={`num font-medium ${tone}`}>{money(remaining)}</dd>
+        </div>
+      </dl>
+      <p className={`mt-2 text-sm ${tone}`}>{pressureCopy[pressure]}</p>
+      <p className="mt-1 text-xs text-slip-muted">
+        Solid ink is spent today. The lighter ink is reserved by this agent’s schedules. The brass mark is one payment, the per-transaction cap.
+      </p>
+    </div>
   );
 }
 

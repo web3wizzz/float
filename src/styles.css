@@ -65,6 +65,7 @@
   --color-good-ink: #1b6b4a;
   --color-bad: #e3846a;
   --color-bad-ink: #9e341f;
+  --color-warn-ink: #6e4b16;
   --color-slip-muted: #3f4c46;
 
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
