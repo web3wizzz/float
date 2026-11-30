@@ -14,7 +14,7 @@ export const DEFAULT_AGENT = {
   label: "payables-1",
 };
 
-/** Simulation account. Not a key. Live mode shows the connected wallet instead. */
+/** Local placeholder account. Not a key. The app shows the connected wallet. */
 export const YOUR_ACCOUNT = "0xF10A7000000000000000000000000000000000F1";
 
 export function shortAddr(address: string): string {
