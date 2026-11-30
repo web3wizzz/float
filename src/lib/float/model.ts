@@ -1,6 +1,12 @@
 import { DIRECTORY, resolvePayee } from "./directory.ts";
 import { actionSchema, type AgentAction } from "./parse.ts";
 
+export interface AskInput extends Room {
+  text: string;
+}
+
+export type AskResult = { ok: true; say: string; action?: AgentAction } | { ok: false };
+
 /** What the agent is still allowed to spend. The vault remains the authority. */
 export interface Room {
   name: string;

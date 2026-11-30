@@ -40,7 +40,7 @@ import {
   type Result,
 } from "@/lib/float/ledger";
 import { describeAction, parseUtterance, type AgentAction } from "@/lib/float/parse";
-import { askFloat, type AskResult } from "@/lib/float/model.server";
+import { askFloat, type AskResult } from "@/lib/float/ask";
 import {
   createScheduleOnVault,
   depositToVault,
