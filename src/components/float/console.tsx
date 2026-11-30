@@ -53,6 +53,7 @@ import {
   revokeOnVault,
   readAgentActive,
   readVaultAvailable,
+  readWalletTusd,
   readVaultPayments,
   wholeToBase,
   withdrawFromVault,
@@ -155,6 +156,10 @@ function loadLedger(raw: string | null): Ledger {
 
 function formatTusd(amount: number): string {
   return amount.toLocaleString("en-US", { maximumFractionDigits: 2 });
+}
+
+function formatBase(amount: bigint): string {
+  return (Number(amount) / 10 ** tusd8Decimals).toLocaleString("en-US", { maximumFractionDigits: tusd8Decimals });
 }
 
 function whoOf(actor?: string): string {
@@ -261,6 +266,26 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
   }
   const publicClient = usePublicClient({ chainId: aevumTestnet.id });
   const { data: walletClient } = useWalletClient({ chainId: aevumTestnet.id });
+  const [walletTusd, setWalletTusd] = useState<bigint | null>(null);
+
+  useEffect(() => {
+    if (!publicClient || !wallet) {
+      setWalletTusd(null);
+      return;
+    }
+    let stop = false;
+    const pull = () => {
+      void readWalletTusd(publicClient, wallet).then((value) => {
+        if (!stop) setWalletTusd(value);
+      });
+    };
+    pull();
+    const id = window.setInterval(pull, 12000);
+    return () => {
+      stop = true;
+      window.clearInterval(id);
+    };
+  }, [publicClient, wallet]);
 
   const live = true;
 
@@ -775,13 +800,11 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
         return;
       }
       if (parsed.action.type === "balance") {
-        if (live && publicClient) {
-          void Promise.all([pause, readVaultAvailable(publicClient)]).then(([, free]) => {
-            const line =
-              free == null
-                ? "No vault is available on Aevum yet."
-                : `${name}, free on Aevum is ${(Number(free) / 10 ** tusd8Decimals).toLocaleString("en-US", { maximumFractionDigits: tusd8Decimals })} tUSD8.`;
-            reply(line);
+        if (live && publicClient && wallet) {
+          void Promise.all([pause, readWalletTusd(publicClient, wallet), readVaultAvailable(publicClient)]).then(([, held, free]) => {
+            const walletLine = held == null ? "Could not read this wallet." : `${name}, this wallet holds ${formatBase(held)} tUSD8.`;
+            const vaultLine = free == null ? "" : ` The vault has ${formatBase(free)} free.`;
+            reply(`${walletLine}${vaultLine}`);
           });
           return;
         }
@@ -929,9 +952,9 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
         {tab === "chat" ? (
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="flex items-baseline justify-between gap-3 py-2">
-              <p className="text-sm text-muted">Free to spend</p>
+              <p className="text-sm text-muted">{isConnected ? "In wallet" : "Free to spend"}</p>
               <button type="button" className="press font-mono text-sm text-ink" onClick={() => setTab("home")}>
-                {formatTusd(available(ledger))} tUSD8
+                {isConnected ? (walletTusd == null ? "…" : `${formatBase(walletTusd)} tUSD8`) : `${formatTusd(available(ledger))} tUSD8`}
               </button>
             </div>
             <div ref={threadRef} className="thread-scroll flex flex-1 flex-col gap-4 overflow-y-auto py-4">
@@ -1038,7 +1061,13 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
 
         {tab === "home" ? (
           <div className="stage space-y-5">
-            <Cheque balance={ledger.balance} free={available(ledger)} reserved={ledger.reserved} account={account} />
+            <Cheque
+              balance={walletTusd == null ? ledger.balance : Number(walletTusd) / 10 ** tusd8Decimals}
+              free={available(ledger)}
+              reserved={ledger.reserved}
+              account={isConnected && wallet ? wallet : account}
+              kicker={walletTusd == null ? "Balance" : "In wallet"}
+            />
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <Quick icon={ArrowUpRight} label="Send" hint="Move tUSD8" primary onClick={() => { setSendMode("once"); setReview(null); setTab("send"); }} />
               <Quick icon={FileText} label="Request" hint="New invoice" onClick={() => { setShowRequest(true); setTab("invoices"); }} />
@@ -1802,7 +1831,7 @@ function Quick({
   );
 }
 
-function Cheque({ balance, free, reserved, account }: { balance: number; free: number; reserved: number; account: string }) {
+function Cheque({ balance, free, reserved, account, kicker = "Balance" }: { balance: number; free: number; reserved: number; account: string; kicker?: string }) {
   return (
     <article className="cheque px-5 pt-5 pb-5">
       <div className="relative">
@@ -1813,7 +1842,7 @@ function Cheque({ balance, free, reserved, account }: { balance: number; free: n
           </span>
           <TokenIcon />
         </div>
-        <p className="kicker mt-6">Balance</p>
+        <p className="kicker mt-6">{kicker}</p>
         <Figures value={formatTusd(balance)} />
         <div className="split mt-5 grid grid-cols-2 gap-3 pt-3">
           <div>

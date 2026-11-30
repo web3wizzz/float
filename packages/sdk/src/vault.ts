@@ -180,6 +180,20 @@ export async function readVaultAvailable(client: PublicClient): Promise<bigint |
   return client.readContract({ address: vault, abi: agentVaultAbi, functionName: "availableBalance" });
 }
 
+/** tUSD8 held by an address, in base units. This is the wallet, not the vault. */
+export async function readWalletTusd(client: PublicClient, account: Address): Promise<bigint | null> {
+  try {
+    return await client.readContract({
+      address: tusd8,
+      abi: erc20Abi,
+      functionName: "balanceOf",
+      args: [account],
+    });
+  } catch {
+    return null;
+  }
+}
+
 /** AgentPaid events from the deploy block, in ranges of at most 1,000 blocks. */
 export async function readVaultPayments(client: PublicClient): Promise<ChainPayment[]> {
   const vault = vaultAddress();
