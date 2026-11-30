@@ -107,7 +107,7 @@ export function parseUtterance(text: string): { action?: AgentAction; error?: st
     const payee = resolvePayee(schedule[2]);
     const everyMs = everyToMs(schedule[3].replace(/\.$/, ""));
     if (!amount) return { error: "Amount must be a whole number of tUSD8." };
-    if (!payee) return { error: `Unknown payee “${schedule[2]}”. Use Acme Studio, DataRelay, or Northwind.` };
+    if (!payee) return { error: `Unknown payee “${schedule[2]}”. Paste a wallet address, or use Acme Studio or DataRelay.` };
     if (!everyMs) return { error: "Could not read the interval. Try “every week” or “every 7d”." };
     return { action: actionSchema.parse({ type: "schedule", payee: payee.address, amount, everyMs, maxRuns: everyMs >= 7 * 86400000 ? 12 : 24, memo: "recurring" }) };
   }
@@ -116,7 +116,7 @@ export function parseUtterance(text: string): { action?: AgentAction; error?: st
   if (pay) {
     const payee = resolvePayee(pay[1]);
     const amount = amountOf(pay[2]);
-    if (!payee) return { error: `Unknown payee “${pay[1]}”. Use Acme Studio, DataRelay, or Northwind.` };
+    if (!payee) return { error: `Unknown payee “${pay[1]}”. Paste a wallet address, or use Acme Studio or DataRelay.` };
     if (!amount) return { error: "Amount must be a whole number of tUSD8." };
     return { action: actionSchema.parse({ type: "pay", payee: payee.address, amount, memo: pay[3] }) };
   }
@@ -126,7 +126,7 @@ export function parseUtterance(text: string): { action?: AgentAction; error?: st
     const amount = amountOf(send[1]);
     const payee = resolvePayee(send[2]);
     if (!amount) return { error: "Amount must be a whole number of tUSD8." };
-    if (!payee) return { error: `Unknown payee “${send[2]}”. Use Acme Studio, DataRelay, or Northwind.` };
+    if (!payee) return { error: `Unknown payee “${send[2]}”. Paste a wallet address, or use Acme Studio or DataRelay.` };
     return { action: actionSchema.parse({ type: "pay", payee: payee.address, amount }) };
   }
 
