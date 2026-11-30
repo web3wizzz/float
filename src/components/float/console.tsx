@@ -40,6 +40,7 @@ import {
   type Result,
 } from "@/lib/float/ledger";
 import { describeAction, parseUtterance, type AgentAction } from "@/lib/float/parse";
+import { askFloat, type AskResult } from "@/lib/float/ask";
 import {
   createScheduleOnVault,
   depositToVault,
@@ -756,7 +757,6 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
   function askAgent(text: string) {
     const trimmed = text.trim();
     if (!trimmed || working) return;
-    const parsed = parseUtterance(trimmed);
     const youId = Date.now();
     setUtterance("");
     setTab("chat");
@@ -769,32 +769,50 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
       setThread((prev) => [...prev, { id: youId + 1, role: "agent", text: line, action }]);
       setWorking(false);
     };
-    if (parsed.error || !parsed.action) {
-      void pause.then(() => reply(parsed.error ?? `${name}, say what you want the agent to do.`));
-      return;
-    }
-    if (parsed.action.type === "balance") {
-      if (live && publicClient) {
-        void Promise.all([pause, readVaultAvailable(publicClient)]).then(([, free]) => {
-          const line =
-            free == null
-              ? "No vault is available on Aevum yet."
-              : `${name}, free on Aevum is ${(Number(free) / 10 ** tusd8Decimals).toLocaleString("en-US", { maximumFractionDigits: tusd8Decimals })} tUSD8.`;
-          reply(line);
-        });
+    const finish = (parsed: { action?: AgentAction; error?: string }, said?: string) => {
+      if (parsed.error || !parsed.action) {
+        void pause.then(() => reply(parsed.error ?? said ?? `${name}, say what you want the agent to do.`));
         return;
       }
-      void pause.then(() =>
-        reply(
-          `${name}, your balance is ${formatTusd(ledger.balance)} tUSD8. ${formatTusd(available(ledger))} is free.${agent?.active ? ` ${agent.label} can spend inside its mandate.` : " No agent is active."}`,
-        ),
-      );
-      return;
-    }
-    const action = parsed.action;
-    setPreparing(true);
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    window.setTimeout(() => reply(`Review this, ${name}. Nothing moves until you approve.`, action), reduce ? 200 : 1600);
+      if (parsed.action.type === "balance") {
+        if (live && publicClient) {
+          void Promise.all([pause, readVaultAvailable(publicClient)]).then(([, free]) => {
+            const line =
+              free == null
+                ? "No vault is available on Aevum yet."
+                : `${name}, free on Aevum is ${(Number(free) / 10 ** tusd8Decimals).toLocaleString("en-US", { maximumFractionDigits: tusd8Decimals })} tUSD8.`;
+            reply(line);
+          });
+          return;
+        }
+        void pause.then(() =>
+          reply(
+            `${name}, your balance is ${formatTusd(ledger.balance)} tUSD8. ${formatTusd(available(ledger))} is free.${agent?.active ? ` ${agent.label} can spend inside its mandate.` : " No agent is active."}`,
+          ),
+        );
+        return;
+      }
+      const action = parsed.action;
+      setPreparing(true);
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      window.setTimeout(() => reply(said ?? `Review this, ${name}. Nothing moves until you approve.`, action), reduce ? 200 : 1600);
+    };
+    const room = {
+      name,
+      free: available(ledger),
+      perTx: agent?.active ? agent.perTxLimit : null,
+      remaining: agent?.active ? Math.max(0, agent.dailyLimit - spentInWindow(agent, at())) : null,
+      agent: agent?.active ? agent.label : null,
+    };
+    void askFloat({ data: { text: trimmed, ...room } })
+      .then((result: AskResult) => {
+        if (!result.ok) {
+          finish(parseUtterance(trimmed));
+          return;
+        }
+        finish(result.action ? { action: result.action } : { error: result.say }, result.say);
+      })
+      .catch(() => finish(parseUtterance(trimmed)));
   }
 
   function decide(id: number, decision: "approved" | "declined", action?: AgentAction) {
