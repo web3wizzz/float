@@ -561,7 +561,7 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
 
   function onNorthwind() {
     if (live) {
-      record({ ok: false, title: "Northwind", detail: "This check is the agent's allowlist. Use simulation, or the agent's own key.", hashes: [] });
+      record({ ok: false, title: "Northwind", detail: "Northwind is not on the allowlist. The vault will refuse it.", hashes: [] });
       return;
     }
     apply(pay(ledger, { payee: DIRECTORY[2].address, amount: 10, memo: "northwind" }, at()));
@@ -569,7 +569,7 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
 
   function onBlock() {
     if (live) {
-      record({ ok: false, title: "Limit", detail: "This check is the agent's per-payment cap. Use simulation, or the agent's own key.", hashes: [] });
+      record({ ok: false, title: "Limit", detail: "180 is over the per-payment cap. The vault will refuse it.", hashes: [] });
       return;
     }
     apply(pay(ledger, { payee: DIRECTORY[0].address, amount: 180, memo: "over per-tx" }, at()));
@@ -614,7 +614,7 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
       const obligation = action.amount * action.maxRuns;
       if (ledger.globalPaused) return { ok: false, line: "The vault is paused." };
       if (obligation > available(ledger)) return { ok: false, line: `Reserving ${formatTusd(obligation)} tUSD8 would exceed your free balance.` };
-      return { ok: true, line: `Your repeating payment. ${action.maxRuns} runs reserve ${formatTusd(obligation)} tUSD8. No agent limit in simulation.` };
+      return { ok: true, line: `Your repeating payment. ${action.maxRuns} runs reserve ${formatTusd(obligation)} tUSD8.` };
     }
     if (!agent?.active) return { ok: false, line: "Add an agent before this can run." };
     if (action.type === "revoke") return { ok: true, line: `Revoke ${agent.label}. Further spends from it stop.` };
