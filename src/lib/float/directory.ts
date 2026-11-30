@@ -23,7 +23,9 @@ export function shortAddr(address: string): string {
 }
 
 export function resolvePayee(query: string): DirectoryEntry | null {
-  const q = query.trim().toLowerCase();
+  const raw = query.trim();
+  if (/^0x[0-9a-fA-F]{40}$/.test(raw)) return { address: raw, label: shortAddr(raw) };
+  const q = raw.toLowerCase();
   if (!q) return null;
   const exact = DIRECTORY.find((p) => p.address.toLowerCase() === q || p.label.toLowerCase() === q);
   if (exact) return exact;

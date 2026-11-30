@@ -254,6 +254,25 @@ export async function depositToVault(publicClient: PublicClient, wallet: WalletC
   return { ok: true, hashes: [...approve.hashes, ...deposited.hashes] };
 }
 
+/** Move tUSD8 from the connected wallet to another address. One transaction. */
+export async function transferTusd(
+  publicClient: PublicClient,
+  wallet: WalletClient,
+  to: Address,
+  amount: bigint,
+): Promise<TxResult> {
+  const account = accountOf(wallet);
+  if (!("address" in account)) return account;
+  return simulateAndSend(publicClient, { writeContract: wallet.writeContract.bind(wallet), account }, {
+    account,
+    address: tusd8,
+    abi: erc20Abi,
+    functionName: "transfer",
+    args: [to, amount],
+    chain: aevumTestnet,
+  });
+}
+
 export async function withdrawFromVault(publicClient: PublicClient, wallet: WalletClient, amount: bigint): Promise<TxResult> {
   const vault = requireVault();
   if (typeof vault !== "string") return vault;

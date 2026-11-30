@@ -6,7 +6,7 @@ import { Link } from "@tanstack/react-router";
 import { createConfig, http, useAccount, useConnect, usePublicClient, useSwitchChain, useWalletClient, WagmiProvider, type Connector } from "wagmi";
 import { injected } from "wagmi/connectors";
 import type { Address } from "viem";
-import { chainId, configured, explorerUrl, aevumTestnet, isHexAddress, rpcUrl, tusd8Decimals, vaultAddress } from "@/lib/float/config";
+import { chainId, configured, explorerUrl, aevumTestnet, isHexAddress, rpcUrl, tusd8Decimals } from "@/lib/float/config";
 import { DEFAULT_AGENT, DIRECTORY, labelOf, resolvePayee, shortAddr } from "@/lib/float/directory";
 import { localAgent, localAgentKey } from "@/lib/float/agent-key";
 import {
@@ -44,7 +44,6 @@ import { askFloat, type AskResult } from "@/lib/float/ask";
 import {
   createScheduleOnVault,
   depositToVault,
-  deployVaultFor,
   executeAgentIntent,
   executeScheduleOnVault,
   pauseAgentOnVault,
@@ -56,7 +55,7 @@ import {
   readVaultAvailable,
   readWalletTusd,
   readVaultPayments,
-  setActiveVault,
+  transferTusd,
   wholeToBase,
   withdrawFromVault,
   type TxResult,
@@ -117,7 +116,6 @@ function WalletGlyph({ id }: { id: string }) {
   return <img src={`/wallets/${id}.svg`} alt="" className="size-10" />;
 }
 const KEY = "float-ledger-v1";
-const VAULT_KEY = "float-vault-v1";
 const NAME_KEY = "float.user-name";
 const field =
   "field min-h-11 w-full rounded-lg bg-paper px-3 font-mono text-sm text-ink outline-none";
@@ -193,7 +191,7 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
   const [agentError, setAgentError] = useState<string | null>(null);
   const [vaultAgents, setVaultAgents] = useState<Record<string, boolean>>({});
   const [settled, setSettled] = useState(0);
-  const [utterance, setUtterance] = useState("send 5 tUSD8 to DataRelay every week");
+  const [utterance, setUtterance] = useState("");
   const [pending, setPending] = useState<AgentAction | null>(null);
   const [thread, setThread] = useState<ThreadMsg[]>([]);
   const composerRef = useRef<HTMLInputElement>(null);
@@ -270,16 +268,6 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
   const publicClient = usePublicClient({ chainId: aevumTestnet.id });
   const { data: walletClient } = useWalletClient({ chainId: aevumTestnet.id });
   const [walletTusd, setWalletTusd] = useState<bigint | null>(null);
-  const [ownVault, setOwnVault] = useState<Address | null>(null);
-  const [vaultOwner, setVaultOwner] = useState<string | null>(null);
-
-  useEffect(() => {
-    const saved = localStorage.getItem(VAULT_KEY);
-    if (saved && isHexAddress(saved)) {
-      setActiveVault(saved);
-      setOwnVault(saved);
-    }
-  }, []);
 
   useEffect(() => {
     if (!publicClient || !wallet) {
@@ -299,28 +287,6 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
       window.clearInterval(id);
     };
   }, [publicClient, wallet]);
-
-  useEffect(() => {
-    if (!publicClient) return;
-    const vault = ownVault ?? vaultAddress();
-    if (!vault) return;
-    let stop = false;
-    void publicClient
-      .readContract({
-        address: vault,
-        abi: [{ type: "function", name: "owner", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] }] as const,
-        functionName: "owner",
-      })
-      .then((owner) => {
-        if (!stop) setVaultOwner(String(owner).toLowerCase());
-      })
-      .catch(() => {
-        if (!stop) setVaultOwner(null);
-      });
-    return () => {
-      stop = true;
-    };
-  }, [publicClient, ownVault]);
 
   const live = true;
 
@@ -521,55 +487,6 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
     apply(deposit(ledger, value, at()));
   }
 
-  async function payOnChain(payee: string, amount: number, noteText: string) {
-    if (!publicClient || !walletClient || !wallet) return;
-    setBusy(true);
-    const hashes: `0x${string}`[] = [];
-    try {
-      if (walletChain !== chainId) await switchChainAsync({ chainId });
-      if (!vaultOwner || vaultOwner !== wallet.toLowerCase()) {
-        setMoving("Your vault");
-        const created = await deployVaultFor(publicClient, walletClient);
-        if (!created.ok) {
-          record({ ok: false, title: "Your vault", detail: created.reason, hashes: [] });
-          return;
-        }
-        hashes.push(...created.hashes);
-        localStorage.setItem(VAULT_KEY, created.vault);
-        setOwnVault(created.vault);
-        setVaultOwner(wallet.toLowerCase());
-      }
-      const base = wholeToBase(amount);
-      const free = (await readVaultAvailable(publicClient)) ?? 0n;
-      if (free < base) {
-        setMoving("Adding");
-        const added = await depositToVault(publicClient, walletClient, base - free);
-        if (!added.ok) {
-          record({ ok: false, title: "Add money", detail: added.reason, hashes });
-          return;
-        }
-        const deposited = added.hashes.at(-1);
-        if (deposited) await publicClient.waitForTransactionReceipt({ hash: deposited });
-        hashes.push(...added.hashes);
-      }
-      setMoving("Sending");
-      const paid = await payAsOwnerOnVault(publicClient, walletClient, asAddress(payee), base, noteText || "Float");
-      if (!paid.ok) {
-        record({ ok: false, title: "Send", detail: paid.reason, hashes });
-        return;
-      }
-      hashes.push(...paid.hashes);
-      const hash = paid.hashes[0];
-      record({ ok: true, title: "Sent", detail: labelOf(payee), hashes }, true);
-      setSlip({ title: "Sent", amount, who: labelOf(payee), hash });
-    } catch (err) {
-      record({ ok: false, title: "Send", detail: err instanceof Error ? err.message : "The payment did not go through.", hashes });
-    } finally {
-      setBusy(false);
-      setMoving(null);
-    }
-  }
-
   function onWithdraw() {
     if (live) {
       void liveSend("Withdraw", (pc, wc) => withdrawFromVault(pc, wc, wholeToBase(Number(fundAmt))), {
@@ -583,7 +500,10 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
 
   function onSendYou(payee: string, amount: number, noteText: string) {
     if (live) {
-      void payOnChain(payee, amount, noteText);
+      void liveSend("Send", (pc, wc) => transferTusd(pc, wc, asAddress(payee), wholeToBase(amount)), {
+        amount,
+        who: labelOf(payee),
+      });
       return;
     }
     apply(sendAsYou(ledger, { payee, amount, memo: noteText }, at()));
@@ -1069,11 +989,21 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
                   <h1 className="mt-4 font-display text-2xl font-medium tracking-display">{name}, what should your agent pay?</h1>
                   <p className="mt-2 max-w-sm text-sm text-muted">Ask about Float, or tell it who to pay. Nothing moves until you approve.</p>
                   <div className="mt-6 flex flex-wrap justify-center gap-2">
-                    {["What is Float?", "What’s my balance?", "Send 5 tUSD8 to DataRelay"].map((prompt) => (
+                    {["What is Float?", "What’s my balance?"].map((prompt) => (
                       <button key={prompt} type="button" className={ghost} onClick={() => askAgent(prompt)}>
                         {prompt}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      className={ghost}
+                      onClick={() => {
+                        setUtterance("send 1 tUSD8 to ");
+                        requestAnimationFrame(() => composerRef.current?.focus());
+                      }}
+                    >
+                      Send to a wallet
+                    </button>
                   </div>
                 </div>
               ) : (
