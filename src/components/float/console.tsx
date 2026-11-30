@@ -6,7 +6,7 @@ import { Link } from "@tanstack/react-router";
 import { createConfig, http, useAccount, useConnect, usePublicClient, useSwitchChain, useWalletClient, WagmiProvider, type Connector } from "wagmi";
 import { injected } from "wagmi/connectors";
 import type { Address } from "viem";
-import { chainId, configured, explorerUrl, aevumTestnet, isHexAddress, rpcUrl, tusd8Decimals } from "@/lib/float/config";
+import { chainId, configured, explorerUrl, aevumTestnet, isHexAddress, rpcUrl, tusd8Decimals, vaultAddress } from "@/lib/float/config";
 import { DEFAULT_AGENT, DIRECTORY, labelOf, resolvePayee, shortAddr } from "@/lib/float/directory";
 import { localAgent, localAgentKey } from "@/lib/float/agent-key";
 import {
@@ -44,6 +44,7 @@ import { askFloat, type AskResult } from "@/lib/float/ask";
 import {
   createScheduleOnVault,
   depositToVault,
+  deployVaultFor,
   executeAgentIntent,
   executeScheduleOnVault,
   pauseAgentOnVault,
@@ -55,6 +56,7 @@ import {
   readVaultAvailable,
   readWalletTusd,
   readVaultPayments,
+  setActiveVault,
   wholeToBase,
   withdrawFromVault,
   type TxResult,
@@ -115,6 +117,7 @@ function WalletGlyph({ id }: { id: string }) {
   return <img src={`/wallets/${id}.svg`} alt="" className="size-10" />;
 }
 const KEY = "float-ledger-v1";
+const VAULT_KEY = "float-vault-v1";
 const NAME_KEY = "float.user-name";
 const field =
   "field min-h-11 w-full rounded-lg bg-paper px-3 font-mono text-sm text-ink outline-none";
@@ -267,6 +270,17 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
   const publicClient = usePublicClient({ chainId: aevumTestnet.id });
   const { data: walletClient } = useWalletClient({ chainId: aevumTestnet.id });
   const [walletTusd, setWalletTusd] = useState<bigint | null>(null);
+  const [ownVault, setOwnVault] = useState<Address | null>(null);
+  const [vaultOwner, setVaultOwner] = useState<string | null>(null);
+  const [paidOnce, setPaidOnce] = useState(false);
+
+  useEffect(() => {
+    const saved = localStorage.getItem(VAULT_KEY);
+    if (saved && isHexAddress(saved)) {
+      setActiveVault(saved);
+      setOwnVault(saved);
+    }
+  }, []);
 
   useEffect(() => {
     if (!publicClient || !wallet) {
@@ -286,6 +300,28 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
       window.clearInterval(id);
     };
   }, [publicClient, wallet]);
+
+  useEffect(() => {
+    if (!publicClient) return;
+    const vault = ownVault ?? vaultAddress();
+    if (!vault) return;
+    let stop = false;
+    void publicClient
+      .readContract({
+        address: vault,
+        abi: [{ type: "function", name: "owner", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] }] as const,
+        functionName: "owner",
+      })
+      .then((owner) => {
+        if (!stop) setVaultOwner(String(owner).toLowerCase());
+      })
+      .catch(() => {
+        if (!stop) setVaultOwner(null);
+      });
+    return () => {
+      stop = true;
+    };
+  }, [publicClient, ownVault]);
 
   const live = true;
 
@@ -484,6 +520,52 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
       return;
     }
     apply(deposit(ledger, value, at()));
+  }
+
+  async function payOnChain() {
+    if (!publicClient || !walletClient || !wallet) return;
+    setBusy(true);
+    const hashes: `0x${string}`[] = [];
+    try {
+      if (walletChain !== chainId) await switchChainAsync({ chainId });
+      if (!vaultOwner || vaultOwner !== wallet.toLowerCase()) {
+        setMoving("Your vault");
+        const created = await deployVaultFor(publicClient, walletClient);
+        if (!created.ok) {
+          record({ ok: false, title: "Your vault", detail: created.reason, hashes: [] });
+          return;
+        }
+        hashes.push(...created.hashes);
+        localStorage.setItem(VAULT_KEY, created.vault);
+        setOwnVault(created.vault);
+        setVaultOwner(wallet.toLowerCase());
+      }
+      setMoving("Adding 1");
+      const added = await depositToVault(publicClient, walletClient, 1_000_000n);
+      if (!added.ok) {
+        record({ ok: false, title: "Add money", detail: added.reason, hashes });
+        return;
+      }
+      const deposited = added.hashes.at(-1);
+      if (deposited) await publicClient.waitForTransactionReceipt({ hash: deposited });
+      hashes.push(...added.hashes);
+      setMoving("Sending 1");
+      const paid = await payAsOwnerOnVault(publicClient, walletClient, asAddress(DIRECTORY[1].address), 1_000_000n, "Float");
+      if (!paid.ok) {
+        record({ ok: false, title: "Send", detail: paid.reason, hashes });
+        return;
+      }
+      hashes.push(...paid.hashes);
+      setPaidOnce(true);
+      const hash = paid.hashes[0];
+      record({ ok: true, title: "Sent 1 tUSD8", detail: "DataRelay", hashes }, true);
+      setSlip({ title: "Sent", amount: 1, who: "DataRelay", hash });
+    } catch (err) {
+      record({ ok: false, title: "Send", detail: err instanceof Error ? err.message : "The payment did not go through.", hashes });
+    } finally {
+      setBusy(false);
+      setMoving(null);
+    }
   }
 
   function onWithdraw() {
@@ -981,6 +1063,14 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
                 <TokenIcon className="size-4" />
               </button>
             </div>
+            {isConnected && !paidOnce && (walletTusd ?? 0n) >= 1_000_000n ? (
+              <div className="mb-3">
+                <button type="button" className={`${primary} w-full`} disabled={busy} onClick={() => void payOnChain()}>
+                  Send 1
+                </button>
+                <p className="mt-2 text-xs text-muted">MetaMask asks for your vault, then the payment.</p>
+              </div>
+            ) : null}
             <div ref={threadRef} className="thread-scroll flex flex-1 flex-col gap-4 overflow-y-auto py-4">
               {thread.length === 0 ? (
                 <div className="flex flex-1 flex-col items-center justify-center px-2 text-center">
