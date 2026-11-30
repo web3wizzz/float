@@ -1,5 +1,7 @@
 # Float
 
+<img src="docs/float-logo.png" alt="Float" width="96">
+
 Give your agents a float, not your keys.
 
 ![Float motion demo](docs/float-demo.gif)
@@ -8,13 +10,17 @@ The same cut with sound is [docs/float-demo.mp4](docs/float-demo.mp4). A README 
 
 The live app is [float-blush-nu.vercel.app](https://float-blush-nu.vercel.app/).
 
-Float is a tUSD8 vault for the Aevum Builder Challenge. The owner deposits the stablecoin and writes a policy. An agent can pay only inside that policy: a per-transaction cap, a rolling day, an allowlist, an expiry, and pause or revoke. A sentence — from a person or from a parser — is only an intent. The vault is the authority.
+Float is an agent wallet for tUSD8 on Aevum. You connect a wallet, tell the agent who to pay, and approve. Nothing moves before that approval. A one-time send is a tUSD8 transfer from the connected wallet to a name or a pasted address. The agent never holds the keys.
+
+An agent mandate still lives in the vault. The owner deposits tUSD8 and writes a policy: a per-transaction cap, a rolling day, an allowlist, an expiry, and pause or revoke. A sentence is only an intent. The vault is the authority for that spend.
+
+The number at the top of the app is the tUSD8 in the connected wallet, not a local balance.
 
 Network: **Aevum testnet, chain id 44005**. Not QDay Origin (44003). Native gas is tQDAY, 18 decimals. RPC, explorer, faucet, the tUSD8 address, the token decimals, and the deployed contract addresses live in one file: `packages/sdk/src/config.ts`. tUSD8 `decimals()` on that network is **6**. Do not copy the token address into another file. The deploy script reads the address and the decimals from that file.
 
-Aevum is the Shanghai EVM. Contracts compile with `evm_version = "shanghai"` (no `MCOPY`, `TSTORE`, or blob opcodes). Live transactions are legacy, type 0. There is no WebSocket RPC. `eth_getLogs` is read in slices of at most 1,000 blocks, starting at the vault deploy block. tUSD8 accepts EIP-3009 `receiveWithAuthorization` (domain name `tUSD8`, version `2`). Live mode can fund the vault with that authorization. A payment that settles on any other chain does not count.
+Aevum is the Shanghai EVM. Contracts compile with `evm_version = "shanghai"` (no `MCOPY`, `TSTORE`, or blob opcodes). Live transactions are legacy, type 0. There is no WebSocket RPC. `eth_getLogs` is read in slices of at most 1,000 blocks, starting at the vault deploy block. tUSD8 accepts EIP-3009 `receiveWithAuthorization` (domain name `tUSD8`, version `2`). The vault can be funded with that authorization. A payment that settles on any other chain does not count.
 
-The vault, escrow, router, and auth addresses in that file are the [live deployment](#deployed-on-aevum). Live mode refuses to invent a transaction while the vault address is empty.
+The vault, escrow, router, and auth addresses in that file are the [live deployment](#deployed-on-aevum).
 
 ## Architecture
 
@@ -36,7 +42,7 @@ flowchart LR
 - **AgentVault** holds the token. Agents call `pay`, or a relayer submits an EIP-712 intent (domain name `Float Vault`). A late schedule pays once and sets `nextRun = now + interval`.
 - **InvoiceEscrow** holds a payment until delivery is confirmed, the confirm window elapses, the due date passes, or the arbiter resolves a dispute.
 - **IAgentAuth.verify(claimedSigner, digest, signature)** is the only signature check. ECDSA ships today. A post-quantum verifier replaces it with `setAuth`.
-- The **console** is the product. Connect an Ethereum wallet that can add a custom network, then send on Aevum. The agent signs an intent. The connected wallet only submits it. Reverts (including `PayeeNotAllowed`) are shown as the contract returned them, with an explorer link when a send succeeds.
+- The **console** is the product. Connect a wallet before the dashboard. A one-time send transfers tUSD8 from that wallet after you approve. An agent spend still goes through the vault, and the connected wallet is the one that submits it. Reverts are shown as the contract returned them, with an explorer link when a send succeeds.
 
 ## Layout
 
@@ -129,9 +135,11 @@ node --experimental-strip-types agent/x402-demo/client.ts
 
 ## Web console
 
-Open [float-blush-nu.vercel.app](https://float-blush-nu.vercel.app/) and connect a wallet on Aevum, chain 44005. Any Ethereum wallet the browser announces can connect. Phantom cannot add Aevum. MetaMask and Rabby can. If the wallet is not connected, or the vault address is empty, Send, Invoice, and Add agent stay off.
+Open [float-blush-nu.vercel.app](https://float-blush-nu.vercel.app/). The app asks for a nickname, then a wallet, and only then shows the dashboard. Any Ethereum wallet the browser announces can connect. Phantom cannot add Aevum. MetaMask and Rabby can. The wallet must be on Aevum, chain 44005.
 
-The product opens as a conversation. You tell the agent what to pay. It answers with a review card, and nothing moves until you approve. Wallet, invoices, agents, and activity sit beside that thread.
+The product opens as a conversation. You tell the agent who to pay, by name or by pasting an address. It answers with a review card. Nothing moves until you approve. A one-time send is one tUSD8 `transfer` from the connected wallet. Invoices, agents, and activity sit beside that thread.
+
+The balance shown is `balanceOf` on tUSD8 for the connected address.
 
 The guided tour is a separate page at `/tour`. Open it from Settings. It is not on Home.
 
