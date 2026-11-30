@@ -1,15 +1,23 @@
-import { useEffect, useLayoutEffect, useState } from "react";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { format } from "date-fns";
+import { Activity, ArrowUp, ArrowUpRight, Bot, FileText, MessageSquare, Moon, Repeat, Settings, Sun, Wallet, X } from "lucide-react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { createConfig, http, useAccount, useConnect, usePublicClient, useSwitchChain, useWalletClient, WagmiProvider } from "wagmi";
 import { injected } from "wagmi/connectors";
 import type { Address } from "viem";
-import { chainId, configured, contracts, explorerUrl, faucetUrl, aevumTestnet, isHexAddress, rpcUrl, tusd8, tusd8Decimals, vaultAddress } from "@/lib/float/config";
-import { DEFAULT_AGENT, DIRECTORY, labelOf, shortAddr } from "@/lib/float/directory";
+import { chainId, configured, explorerUrl, aevumTestnet, isHexAddress, rpcUrl, tusd8Decimals } from "@/lib/float/config";
+import { DEFAULT_AGENT, DIRECTORY, labelOf, resolvePayee, shortAddr } from "@/lib/float/directory";
+import { localAgent, localAgentKey } from "@/lib/float/agent-key";
+import { dailyUsage } from "@/lib/float/daily";
+import { demoLedger } from "@/lib/float/demo";
+import type { LedgerMode } from "@/lib/float/tabs";
 import {
   HOUR_MS,
+  DAY_MS,
   available,
   buyX402,
+  cancelSchedule,
   confirmInvoice,
   createSchedule,
   deposit,
@@ -19,11 +27,13 @@ import {
   freshLedger,
   fundInvoice,
   markDelivered,
+  openInvoice,
   pay,
   registerAgent,
   replayProof,
   resolveInvoice,
   revokeAgent,
+  sendAsYou,
   setGlobalPaused,
   setPaused,
   withdraw,
@@ -33,29 +43,25 @@ import {
   type Result,
 } from "@/lib/float/ledger";
 import { describeAction, parseUtterance, type AgentAction } from "@/lib/float/parse";
-import { dailyUsage } from "@/lib/float/daily";
-import { demoLedger } from "@/lib/float/demo";
-import type { ConsoleTab, LedgerMode } from "@/lib/float/tabs";
 import {
   createScheduleOnVault,
   depositToVault,
+  executeAgentIntent,
   executeScheduleOnVault,
-  fundInvoiceOnVault,
   pauseAgentOnVault,
   pauseVaultOnVault,
-  payFromVault,
+  payAsOwnerOnVault,
   registerOnVault,
   revokeOnVault,
+  readAgentActive,
+  readVaultAvailable,
+  readVaultPayments,
   wholeToBase,
   withdrawFromVault,
   type TxResult,
 } from "../../../packages/sdk/src/vault.ts";
-import { fieldClass, formatClock, formatDay, money, NAV } from "./format";
-import { Btn, DailyGauge, Empty, Field, Mark, NavLink, Rule, Sheet } from "./ui";
 
-type Role = "owner" | "agent" | "payee" | "arbiter";
-type Confirm = "revoke" | "reset" | null;
-type StoreSlot = "sim" | "demo";
+type Tab = "chat" | "home" | "send" | "invoices" | "agents" | "activity";
 
 interface Receipt {
   id: number;
@@ -65,16 +71,72 @@ interface Receipt {
   hashes: string[];
 }
 
+interface ThreadMsg {
+  id: number;
+  role: "you" | "agent";
+  text: string;
+  action?: AgentAction;
+  decision?: "approved" | "declined";
+}
+
 const queryClient = new QueryClient();
 const wagmiConfig = createConfig({
   chains: [aevumTestnet],
   connectors: [injected()],
+  multiInjectedProviderDiscovery: true,
   transports: { [aevumTestnet.id]: http(rpcUrl) },
   ssr: true,
 });
 
-const SIM_KEY = "float-ledger-v1";
+const WALLETS: { id: string; name: string; match: RegExp; open: (page: string) => string | null }[] = [
+  { id: "metamask", name: "MetaMask", match: /metamask/i, open: (page) => `https://metamask.app.link/dapp/${page}` },
+  {
+    id: "phantom",
+    name: "Phantom",
+    match: /phantom/i,
+    open: (page) => {
+      const url = encodeURIComponent(`https://${page}`);
+      return `https://phantom.app/ul/browse/${url}?ref=${url}`;
+    },
+  },
+  { id: "rabby", name: "Rabby", match: /rabby/i, open: () => null },
+  { id: "rainbow", name: "Rainbow", match: /rainbow/i, open: (page) => `https://rnbwapp.com/browser?url=${encodeURIComponent(`https://${page}`)}` },
+  { id: "coinbase", name: "Coinbase", match: /coinbase/i, open: (page) => `https://go.cb-w.com/dapp?cb_url=${encodeURIComponent(`https://${page}`)}` },
+  { id: "trust", name: "Trust", match: /trust/i, open: (page) => `https://link.trustwallet.com/open_url?coin_id=60&url=${encodeURIComponent(`https://${page}`)}` },
+  {
+    id: "okx",
+    name: "OKX",
+    match: /okx|okex/i,
+    open: (page) => `https://www.okx.com/download?deeplink=${encodeURIComponent(`okx://wallet/dapp/url?dappUrl=${encodeURIComponent(`https://${page}`)}`)}`,
+  },
+  { id: "brave", name: "Brave", match: /brave/i, open: () => null },
+];
+
+function WalletGlyph({ id }: { id: string }) {
+  return <img src={`/wallets/${id}.svg`} alt="" className="size-10" />;
+}
+const KEY = "float-ledger-v1";
 const DEMO_KEY = "float-ledger-demo-v1";
+const NAME_KEY = "float.user-name";
+const field =
+  "field min-h-11 w-full rounded-lg bg-paper px-3 font-mono text-sm text-ink outline-none";
+const THEME_KEY = "float.theme";
+const primary =
+  "press min-h-12 rounded-xl bg-seal px-4 text-sm font-medium text-on-seal disabled:opacity-40";
+const ghost =
+  "press min-h-11 rounded-lg bg-surface px-4 text-sm text-ink shadow-plane disabled:opacity-40";
+const dangerBtn =
+  "press min-h-11 rounded-lg bg-surface px-4 text-sm text-stamp shadow-plane disabled:opacity-40";
+const iconBtn =
+  "press grid size-11 shrink-0 place-items-center rounded-lg bg-surface text-ink shadow-plane";
+
+const NAV: { id: Tab; label: string; icon: typeof MessageSquare }[] = [
+  { id: "chat", label: "Chat", icon: MessageSquare },
+  { id: "home", label: "Wallet", icon: Wallet },
+  { id: "invoices", label: "Invoices", icon: FileText },
+  { id: "agents", label: "Agents", icon: Bot },
+  { id: "activity", label: "Activity", icon: Activity },
+];
 
 function loadLedger(raw: string | null): Ledger {
   if (!raw) return freshLedger();
@@ -94,73 +156,246 @@ function loadLedger(raw: string | null): Ledger {
   }
 }
 
-function agentState(agent: Agent, globalPaused: boolean, clock: number | null): string {
-  if (globalPaused) return "Vault paused";
-  if (!agent.active) return "Revoked";
-  if (agent.paused) return "Paused";
-  if (agent.expiry !== 0 && clock != null && clock > agent.expiry) return "Expired";
-  return "Can spend";
+function formatTusd(amount: number): string {
+  return amount.toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
-export function Console({ tab, mode }: { tab: ConsoleTab; mode: LedgerMode }) {
-  const navigate = useNavigate();
+function whoOf(actor?: string): string {
+  if (!actor || actor === "you") return "You";
+  return actor;
+}
+
+function digits(value: string): string {
+  return value.replace(/[^\d]/g, "");
+}
+
+export function Console({ surface = "app", mode = "simulation" }: { surface?: "app" | "tour"; mode?: LedgerMode }) {
   const [ledger, setLedger] = useState<Ledger>(freshLedger);
   const [ready, setReady] = useState(false);
+  const [name, setName] = useState("");
+  const [named, setNamed] = useState<boolean | null>(null);
+  const [theme, setTheme] = useState<"light" | "dark">("dark");
   const [now, setNow] = useState<number | null>(null);
-  const [role, setRole] = useState<Role>("owner");
-  const [amount, setAmount] = useState("1000");
+  const [tab, setTab] = useState<Tab>(mode === "demo" ? "home" : "chat");
+  const [fundAmt, setFundAmt] = useState("1000");
   const [perTx, setPerTx] = useState("150");
   const [daily, setDaily] = useState("400");
-  const [expiryDays, setExpiryDays] = useState("0");
+  const [expiryDays, setExpiryDays] = useState("");
+  const [agentLabel, setAgentLabel] = useState(DEFAULT_AGENT.label);
+  const [agentAddr, setAgentAddr] = useState(DEFAULT_AGENT.address);
   const [allow, setAllow] = useState<string[]>([DIRECTORY[0].address, DIRECTORY[1].address]);
-  const [utterance, setUtterance] = useState("pay Acme Studio 120 tUSD8 for invoice INV-0142");
+  const [showAdd, setShowAdd] = useState(false);
+  const [agentError, setAgentError] = useState<string | null>(null);
+  const [vaultAgents, setVaultAgents] = useState<Record<string, boolean>>({});
+  const [settled, setSettled] = useState(0);
+  const [utterance, setUtterance] = useState("send 5 tUSD8 to DataRelay every week");
   const [pending, setPending] = useState<AgentAction | null>(null);
+  const [thread, setThread] = useState<ThreadMsg[]>([]);
+  const composerRef = useRef<HTMLInputElement>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [walletsOpen, setWalletsOpen] = useState(false);
+  const [intro, setIntro] = useState(surface === "app" && mode !== "demo");
   const [note, setNote] = useState<string | null>(null);
-  const [schedPayee, setSchedPayee] = useState(DIRECTORY[0].address);
-  const [schedAmt, setSchedAmt] = useState("5");
-  const [schedEvery, setSchedEvery] = useState(String(HOUR_MS));
+  const [contact, setContact] = useState(DIRECTORY[1].address);
+  const [customPayee, setCustomPayee] = useState("");
+  const [sendAmt, setSendAmt] = useState("5");
+  const [memo, setMemo] = useState("");
+  const [sendMode, setSendMode] = useState<"once" | "repeat">("once");
+  const [review, setReview] = useState<{ payee: string; amount: number; memo: string; repeat: boolean } | null>(null);
+  const [showRequest, setShowRequest] = useState(false);
+  const [draftPayee, setDraftPayee] = useState(DIRECTORY[0].address);
+  const [draftAmt, setDraftAmt] = useState("40");
+  const [draftMemo, setDraftMemo] = useState("");
   const [lastProof, setLastProof] = useState<string | null>(null);
-  const [slot, setSlot] = useState<StoreSlot>("sim");
   const [receipts, setReceipts] = useState<Receipt[]>([]);
+  const [chainPays, setChainPays] = useState<Awaited<ReturnType<typeof readVaultPayments>>>([]);
   const [busy, setBusy] = useState(false);
-  const [busyTitle, setBusyTitle] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState<Confirm>(null);
-  const { address: wallet, chainId: walletChain, isConnected } = useAccount();
+  const [working, setWorking] = useState(false);
+  const [moving, setMoving] = useState<string | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const [slip, setSlip] = useState<{ title: string; amount?: number; who?: string; hash?: string } | null>(null);
+  const { address: wallet, chainId: walletChain, connector, isConnected } = useAccount();
   const { connect, connectors, isPending } = useConnect();
   const { switchChainAsync } = useSwitchChain();
+
+  async function openAevum() {
+    try {
+      await switchChainAsync({ chainId });
+      return;
+    } catch {
+      // The wallet does not have Aevum yet. Ask it to add the chain.
+    }
+    const provider = (await connector?.getProvider()) as { request?: (args: { method: string; params?: unknown[] }) => Promise<unknown> } | undefined;
+    if (!provider?.request) {
+      setNote("This wallet cannot add Aevum. Use one that allows a custom network.");
+      return;
+    }
+    try {
+      await provider.request({
+        method: "wallet_addEthereumChain",
+        params: [
+          {
+            chainId: `0x${chainId.toString(16)}`,
+            chainName: aevumTestnet.name,
+            nativeCurrency: aevumTestnet.nativeCurrency,
+            rpcUrls: [rpcUrl],
+            blockExplorerUrls: [explorerUrl],
+          },
+        ],
+      });
+      await switchChainAsync({ chainId });
+    } catch {
+      setNote("This wallet will not add Aevum. Phantom only allows its own networks. Use MetaMask or Rabby.");
+    }
+  }
+
+  function chooseWallet(id: string) {
+    setWalletsOpen(false);
+    const choice = WALLETS.find((item) => item.id === id);
+    const found = choice ? connectors.find((connector) => choice.match.test(connector.name) || choice.match.test(connector.id)) : undefined;
+    if (found) {
+      void connect({ connector: found, chainId });
+      return;
+    }
+    const page = `${window.location.host}${window.location.pathname}`;
+    const href = choice?.open(page);
+    if (href) window.location.assign(href);
+  }
   const publicClient = usePublicClient({ chainId: aevumTestnet.id });
   const { data: walletClient } = useWalletClient({ chainId: aevumTestnet.id });
 
-  const live = mode === "live";
+  const navigate = useNavigate();
   const demo = mode === "demo";
-
-  function go(next: ConsoleTab) {
-    void navigate({ to: "/", search: { tab: next, mode } });
-  }
-
-  function setMode(next: LedgerMode) {
-    void navigate({ to: "/", search: { tab, mode: next } });
-  }
+  const live = !demo;
 
   useLayoutEffect(() => {
-    const nextSlot: StoreSlot = mode === "demo" ? "demo" : "sim";
-    const raw = localStorage.getItem(nextSlot === "demo" ? DEMO_KEY : SIM_KEY);
-    const next = nextSlot === "demo" && raw == null ? demoLedger(Date.now()) : loadLedger(raw);
-    setSlot(nextSlot);
-    setLedger(next);
+    const storedName = localStorage.getItem(NAME_KEY)?.trim() ?? "";
+    const storedTheme = localStorage.getItem(THEME_KEY);
+    if (storedTheme === "dark" || storedTheme === "light") setTheme(storedTheme);
+    if (demo) {
+      const raw = localStorage.getItem(DEMO_KEY);
+      const next = raw == null ? demoLedger(Date.now()) : loadLedger(raw);
+      setLedger(next);
+      if (next.agents[0]) setAgentAddr(next.agents[0].address);
+      setName(storedName || "Demo");
+      setNamed(true);
+      setIntro(false);
+      setTab("home");
+    } else {
+      const saved = loadLedger(localStorage.getItem(KEY));
+      const revoked = saved.feed.some((item) => item.title.startsWith("Revoked "));
+      if (saved.agents.length === 0 && !revoked) {
+        const who = localAgent();
+        const result = registerAgent(
+          saved,
+          {
+            address: who.address,
+            label: DEFAULT_AGENT.label,
+            perTxLimit: 150,
+            dailyLimit: 400,
+            allow: [DIRECTORY[0].address, DIRECTORY[1].address],
+          },
+          Date.now(),
+        );
+        setLedger(result.ok ? result.ledger : saved);
+        setAgentAddr(who.address);
+      } else {
+        setLedger(saved);
+        if (saved.agents[0]) setAgentAddr(saved.agents[0].address);
+      }
+      setName(storedName);
+      setNamed(storedName.length > 0);
+    }
     setNow(Date.now());
     setReady(true);
-  }, [mode]);
+  }, [demo]);
+
+  useEffect(() => {
+    if (!intro || !ready || named === null) return;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const id = window.setTimeout(() => setIntro(false), reduce ? 200 : 1600);
+    return () => window.clearTimeout(id);
+  }, [intro, ready, named]);
 
   useEffect(() => {
     if (!ready) return;
-    localStorage.setItem(slot === "demo" ? DEMO_KEY : SIM_KEY, JSON.stringify(ledger));
-  }, [ledger, ready, slot]);
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem(THEME_KEY, theme);
+  }, [theme, ready]);
+
+  useEffect(() => {
+    if (!ready) return;
+    localStorage.setItem(demo ? DEMO_KEY : KEY, JSON.stringify(ledger));
+  }, [ledger, ready, demo]);
+
+  useEffect(() => {
+    if (!ready || live) return;
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [ready, live]);
+
+  useEffect(() => {
+    if (!live || !publicClient) {
+      setVaultAgents({});
+      return;
+    }
+    const addresses = ledger.agents.map((item) => item.address).filter(isHexAddress);
+    let cancel = false;
+    void Promise.all(
+      addresses.map(async (address) => {
+        try {
+          return [address.toLowerCase(), await readAgentActive(publicClient, address)] as const;
+        } catch {
+          return [address.toLowerCase(), false] as const;
+        }
+      }),
+    ).then((rows) => {
+      if (!cancel) setVaultAgents(Object.fromEntries(rows));
+    });
+    return () => {
+      cancel = true;
+    };
+  }, [live, publicClient, ledger.agents, settled]);
+
+  useEffect(() => {
+    if (!live || !publicClient) return;
+    let cancel = false;
+    void readVaultPayments(publicClient)
+      .then((rows) => {
+        if (!cancel) setChainPays(rows);
+      })
+      .catch(() => {
+        if (!cancel) setChainPays([]);
+      });
+    return () => {
+      cancel = true;
+    };
+  }, [live, publicClient, receipts]);
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const typing = !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable);
+      if (event.key === "Escape") {
+        setSettingsOpen(false);
+        return;
+      }
+      const command = (event.key === "k" || event.key === "K") && (event.metaKey || event.ctrlKey);
+      if (command || (event.key === "/" && !typing)) {
+        event.preventDefault();
+        setTab("chat");
+        requestAnimationFrame(() => composerRef.current?.focus());
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const clock = now == null ? null : now + ledger.offsetMs;
-  const agent = ledger.agents.find((a) => a.active) ?? ledger.agents[0];
-  const usage = agent && clock != null ? dailyUsage(agent, ledger.schedules, clock) : null;
-  const left = usage?.remaining ?? (agent ? agent.dailyLimit : 0);
+  const activeAgents = ledger.agents.filter((item) => item.active);
+  const agent = activeAgents[0] ?? ledger.agents[0];
+  const account = wallet ?? "";
 
   function at(): number {
     return (now ?? Date.now()) + ledger.offsetMs;
@@ -172,18 +407,19 @@ export function Console({ tab, mode }: { tab: ConsoleTab; mode: LedgerMode }) {
     if (result.proof) setLastProof(result.proof);
   }
 
-  function record(entry: Omit<Receipt, "id">) {
+  function record(entry: Omit<Receipt, "id">, quiet = false) {
     setReceipts((prev) => [{ ...entry, id: Date.now() }, ...prev].slice(0, 12));
-    setNote(entry.detail);
-    if (!entry.ok) go("activity");
+    if (!quiet) setNote(entry.detail);
+    if (!entry.ok) setTab("activity");
   }
 
   async function liveSend(
     title: string,
     run: (pc: NonNullable<typeof publicClient>, wc: NonNullable<typeof walletClient>) => Promise<TxResult>,
+    about?: { amount?: number; who?: string },
   ) {
     if (!publicClient || !walletClient) {
-      record({ ok: false, title, detail: "Connect a wallet on Aevum before sending a transaction.", hashes: [] });
+      record({ ok: false, title, detail: "Connect a wallet on Aevum before this can send.", hashes: [] });
       return;
     }
     if (walletChain !== chainId) {
@@ -194,20 +430,28 @@ export function Console({ tab, mode }: { tab: ConsoleTab; mode: LedgerMode }) {
         return;
       }
     }
+    const money = /money|schedule|withdraw|buy/i.test(title);
     setBusy(true);
-    setBusyTitle(title);
+    if (money) setMoving(title);
     try {
       const result = await run(publicClient, walletClient);
       if (result.ok) {
-        record({ ok: true, title, detail: result.hashes.map((hash) => `${explorerUrl}/tx/${hash}`).join(" "), hashes: [...result.hashes] });
+        const hash = result.hashes[0];
+        record({ ok: true, title, detail: hash ? "Sent" : title, hashes: [...result.hashes] }, money);
+        if (money) setSlip({ title, amount: about?.amount, who: about?.who, hash });
+        if (hash) {
+          await publicClient.waitForTransactionReceipt({ hash });
+          setChainPays(await readVaultPayments(publicClient));
+          setSettled((count) => count + 1);
+        }
       } else {
         record({ ok: false, title, detail: result.reason, hashes: [] });
       }
     } catch (err) {
-      record({ ok: false, title, detail: err instanceof Error ? err.message : "reverted", hashes: [] });
+      record({ ok: false, title, detail: err instanceof Error ? err.message : "The payment did not go through.", hashes: [] });
     } finally {
       setBusy(false);
-      setBusyTitle(null);
+      setMoving(null);
     }
   }
 
@@ -216,1321 +460,1759 @@ export function Console({ tab, mode }: { tab: ConsoleTab; mode: LedgerMode }) {
     return value;
   }
 
-  function asRole(expected: Role) {
-    if (role !== expected) setRole(expected);
-    return true;
+  function resolveRecipient(): string | null {
+    const typed = customPayee.trim();
+    if (typed) {
+      if (isHexAddress(typed)) return typed;
+      return resolvePayee(typed)?.address ?? null;
+    }
+    return contact;
   }
 
-  function onDeposit(value = Number(amount)) {
-    if (!asRole("owner")) return;
+  function onDeposit(value = Number(fundAmt)) {
     if (live) {
-      void liveSend("Deposit", (pc, wc) => depositToVault(pc, wc, wholeToBase(value)));
+      void liveSend("Add money", (pc, wc) => depositToVault(pc, wc, wholeToBase(value)), { amount: value, who: "Your vault" });
       return;
     }
     apply(deposit(ledger, value, at()));
   }
 
   function onWithdraw() {
-    if (!asRole("owner")) return;
     if (live) {
-      void liveSend("Withdraw", (pc, wc) => withdrawFromVault(pc, wc, wholeToBase(Number(amount))));
+      void liveSend("Withdraw", (pc, wc) => withdrawFromVault(pc, wc, wholeToBase(Number(fundAmt))), {
+        amount: Number(fundAmt),
+        who: "You",
+      });
       return;
     }
-    apply(withdraw(ledger, Number(amount), at()));
+    apply(withdraw(ledger, Number(fundAmt), at()));
   }
 
-  function onRegister() {
-    if (!asRole("owner")) return;
-    const expiry = expiryDays === "0" ? 0 : at() + Number(expiryDays) * 24 * HOUR_MS;
+  function onSendYou(payee: string, amount: number, noteText: string) {
     if (live) {
-      void liveSend("Approve agent", (pc, wc) =>
-        registerOnVault(pc, wc, asAddress(DEFAULT_AGENT.address), wholeToBase(Number(perTx)), wholeToBase(Number(daily)), allow.filter(isHexAddress)),
+      void liveSend("Send money", (pc, wc) => payAsOwnerOnVault(pc, wc, asAddress(payee), wholeToBase(amount), noteText), {
+        amount,
+        who: labelOf(payee),
+      });
+      return;
+    }
+    apply(sendAsYou(ledger, { payee, amount, memo: noteText }, at()));
+  }
+
+  function onScheduleYou(payee: string, amount: number, intervalMs: number, noteText: string, maxRuns?: number) {
+    const runs = maxRuns ?? (intervalMs >= 7 * DAY_MS ? 12 : 6);
+    if (live) {
+      if (!agent?.active) {
+        record({ ok: false, title: "Schedule", detail: "Add an agent first. A repeating payment on Aevum uses that agent's mandate.", hashes: [] });
+        return;
+      }
+      void liveSend("Schedule", (pc, wc) =>
+        createScheduleOnVault(
+          pc,
+          wc,
+          asAddress(agent.address),
+          asAddress(payee),
+          wholeToBase(amount),
+          BigInt(Math.max(3600, Math.floor(intervalMs / 1000))),
+          runs,
+          noteText || "recurring",
+        ),
+        { amount, who: labelOf(payee) },
       );
       return;
     }
-    apply(
-      registerAgent(
-        ledger,
-        {
-          perTxLimit: Number(perTx),
-          dailyLimit: Number(daily),
-          allow,
-          allowAny: false,
-          expiry,
-        },
-        at(),
-      ),
-    );
+    apply(createSchedule(ledger, { payee, amount, intervalMs, maxRuns: runs, memo: noteText || "recurring", byYou: true }, at()));
   }
 
-  function onFundInvoice(id: string) {
-    if (!asRole("agent")) return;
+  function onPayInvoice(id: string) {
     if (live) {
-      const inv = ledger.invoices.find((item) => item.id === id);
-      void liveSend(`Fund ${id}`, (pc, wc) => fundInvoiceOnVault(pc, wc, BigInt(inv?.numericId ?? 1)));
+      record({
+        ok: false,
+        title: "Invoice",
+        detail: "On Aevum the payee opens the invoice. Fund the on-chain id. A local draft is not an invoice number.",
+        hashes: [],
+      });
       return;
     }
-    apply(fundInvoice(ledger, id, at()));
+    apply(fundInvoice(ledger, id, at(), "you"));
+  }
+
+  function addMandate(input?: { label: string; address: string; perTxLimit: number; dailyLimit: number; allow: string[]; expiry: number }) {
+    if (!input && !isHexAddress(agentAddr)) {
+      setAgentError("Enter a valid agent address.");
+      return;
+    }
+    const body = input ?? {
+      label: agentLabel.trim() || DEFAULT_AGENT.label,
+      address: agentAddr,
+      perTxLimit: Number(perTx),
+      dailyLimit: Number(daily),
+      allow,
+      expiry: expiryDays ? at() + Number(expiryDays) * DAY_MS : 0,
+    };
+    setAgentError(null);
+    if (live) {
+      const expirySeconds = body.expiry > 0 ? BigInt(Math.floor(body.expiry / 1000)) : 0n;
+      void liveSend("Add agent", (pc, wc) =>
+        registerOnVault(pc, wc, asAddress(body.address), wholeToBase(body.perTxLimit), wholeToBase(body.dailyLimit), body.allow.filter(isHexAddress), expirySeconds),
+      );
+      return;
+    }
+    apply(registerAgent(ledger, { ...body, allowAny: false }, at()));
+    setShowAdd(false);
   }
 
   function onBuy() {
-    if (!asRole("agent")) return;
     if (live) {
-      void liveSend("Buy oracle", (pc, wc) => payFromVault(pc, wc, asAddress(DIRECTORY[1].address), wholeToBase(25), "x402"));
+      const oracle = ledger.x402[0];
+      void liveSend(
+        "Buy oracle",
+        (pc, wc) => executeAgentIntent(pc, wc, localAgentKey(), asAddress(oracle.payTo), wholeToBase(oracle.price), "oracle"),
+        { amount: oracle.price, who: labelOf(oracle.payTo) },
+      );
       return;
     }
     const result = buyX402(ledger, "oracle", at());
     apply(result);
-    if (!result.ok) go("activity");
   }
 
   function onNorthwind() {
-    if (!asRole("agent")) return;
     if (live) {
-      void liveSend("Try Northwind", (pc, wc) => payFromVault(pc, wc, asAddress(DIRECTORY[2].address), wholeToBase(10), "northwind"));
+      record({ ok: false, title: "Northwind", detail: "This check is the agent's allowlist. Use simulation, or the agent's own key.", hashes: [] });
       return;
     }
     apply(pay(ledger, { payee: DIRECTORY[2].address, amount: 10, memo: "northwind" }, at()));
-    go("activity");
   }
 
   function onBlock() {
-    if (!asRole("agent")) return;
     if (live) {
-      void liveSend("Over per-tx", (pc, wc) => payFromVault(pc, wc, asAddress(DIRECTORY[0].address), wholeToBase(180), "over per-tx"));
+      record({ ok: false, title: "Limit", detail: "This check is the agent's per-payment cap. Use simulation, or the agent's own key.", hashes: [] });
       return;
     }
     apply(pay(ledger, { payee: DIRECTORY[0].address, amount: 180, memo: "over per-tx" }, at()));
-    go("activity");
   }
 
-  function onRevoke() {
-    if (!asRole("owner")) return;
+  function onRevoke(address?: string) {
+    const who = address ?? agent?.address ?? DEFAULT_AGENT.address;
     if (live) {
-      void liveSend("Revoke", (pc, wc) => revokeOnVault(pc, wc, asAddress(agent?.address ?? DEFAULT_AGENT.address)));
+      void liveSend("Revoke", (pc, wc) => revokeOnVault(pc, wc, asAddress(who)));
       return;
     }
-    apply(revokeAgent(ledger, at()));
+    apply(revokeAgent(ledger, at(), who));
+  }
+
+  function onReplay() {
+    if (!lastProof && !ledger.usedProofs[0]) {
+      setNote("Buy the oracle first. There is no proof to replay.");
+      return;
+    }
+    apply(replayProof(ledger, lastProof ?? ledger.usedProofs[0], at()));
+  }
+
+  function checkIntent(action: AgentAction): { ok: boolean; line: string } {
+    if (action.type === "balance") return { ok: true, line: "This only reads your balance." };
+    if (live && action.type === "schedule") {
+      if (!agent?.active) return { ok: false, line: "Add an agent. A repeating payment on Aevum uses that mandate." };
+      return { ok: true, line: `Repeats through ${agent.label}. Its per-payment and daily limits apply. ${action.maxRuns} runs.` };
+    }
+    if (live && action.type === "pay") {
+      return { ok: true, line: "Your payment on Aevum. No agent limit. Reserved funds stay locked." };
+    }
+    if (action.type === "pay") {
+      const inv = action.memo ? ledger.invoices.find((item) => item.id === action.memo) : undefined;
+      if (ledger.globalPaused) return { ok: false, line: "The vault is paused." };
+      if (action.amount > available(ledger)) return { ok: false, line: `Not enough free balance. ${formatTusd(available(ledger))} tUSD8 is available.` };
+      if (inv && inv.status === "open" && inv.amount === action.amount) {
+        return { ok: true, line: "Pays this invoice into escrow from your balance. No agent limit." };
+      }
+      return { ok: true, line: "Your payment. No agent spending limit applies." };
+    }
+    if (action.type === "schedule") {
+      const obligation = action.amount * action.maxRuns;
+      if (ledger.globalPaused) return { ok: false, line: "The vault is paused." };
+      if (obligation > available(ledger)) return { ok: false, line: `Reserving ${formatTusd(obligation)} tUSD8 would exceed your free balance.` };
+      return { ok: true, line: `Your repeating payment. ${action.maxRuns} runs reserve ${formatTusd(obligation)} tUSD8. No agent limit in simulation.` };
+    }
+    if (!agent?.active) return { ok: false, line: "Add an agent before this can run." };
+    if (action.type === "revoke") return { ok: true, line: `Revoke ${agent.label}. Further spends from it stop.` };
+    if (action.type === "pause") return { ok: true, line: agent.paused ? `Resume ${agent.label}.` : `Pause ${agent.label}.` };
+    const reason = clock == null ? "Still loading." : explainPolicy(agent, DIRECTORY[1].address, 25, clock, ledger.globalPaused);
+    if (reason) return { ok: false, line: reason };
+    if (25 > available(ledger)) return { ok: false, line: "Not enough free balance for the oracle." };
+    return { ok: true, line: `${agent.label} can buy the oracle. 25 tUSD8 is inside its mandate.` };
   }
 
   function runAction(action: AgentAction) {
-    if (live) {
-      void runLiveAction(action);
-      return;
-    }
-    const ts = at();
     if (action.type === "balance") {
       setNote(
         agent
-          ? `Vault ${ledger.balance} tUSD8. ${available(ledger)} free. ${ledger.reserved} reserved. ${agent.label} has ${left} left today.`
-          : `Vault ${ledger.balance} tUSD8. No agent approved yet.`,
+          ? `${name}, your balance is ${formatTusd(ledger.balance)} tUSD8. ${formatTusd(available(ledger))} is free. ${agent.label} is one of your agents.`
+          : `${name}, your balance is ${formatTusd(ledger.balance)} tUSD8. No agent added.`,
       );
+      setTab("home");
       return;
     }
     if (action.type === "pause") {
-      if (!asRole("owner")) return;
-      apply(setPaused(ledger, !(agent?.paused ?? false), ts));
+      if (!agent) return;
+      if (live) {
+        void liveSend(agent.paused ? "Resume agent" : "Pause agent", (pc, wc) => pauseAgentOnVault(pc, wc, asAddress(agent.address), !agent.paused));
+        return;
+      }
+      apply(setPaused(ledger, !agent.paused, at(), agent.address));
+      setTab("agents");
       return;
     }
     if (action.type === "revoke") {
       onRevoke();
+      setTab("agents");
       return;
     }
     if (action.type === "x402") {
       onBuy();
+      setTab("agents");
       return;
     }
     if (action.type === "pay") {
-      if (!asRole("agent")) return;
-      if (action.memo?.startsWith("INV-")) {
-        const inv = ledger.invoices.find((i) => i.id === action.memo);
+      if (action.memo) {
+        const inv = ledger.invoices.find((item) => item.id === action.memo);
         if (inv && inv.status === "open" && inv.amount === action.amount) {
-          apply(fundInvoice(ledger, inv.id, ts));
-          go("invoices");
+          onPayInvoice(inv.id);
+          setTab("invoices");
           return;
         }
       }
-      apply(pay(ledger, { payee: action.payee, amount: action.amount, memo: action.memo ?? "" }, ts));
+      onSendYou(action.payee, action.amount, action.memo ?? "");
+      setTab("activity");
       return;
     }
-    if (!asRole(role === "agent" ? "agent" : "owner")) return;
-    apply(
-      createSchedule(
-        ledger,
-        {
-          payee: action.payee,
-          amount: action.amount,
-          intervalMs: action.everyMs,
-          maxRuns: action.maxRuns,
-          memo: action.memo ?? "recurring",
-          byAgent: role === "agent",
-        },
-        ts,
-      ),
-    );
-    go("send");
-  }
-
-  async function runLiveAction(action: AgentAction) {
-    const who = asAddress(agent?.address ?? DEFAULT_AGENT.address);
-    if (action.type === "balance") {
-      const deployed = vaultAddress();
-      setNote(deployed ? `Live vault ${deployed} on Aevum ${chainId}. The contract is the balance, not this sentence.` : "Vault address is empty. Nothing was sent.");
-      return;
-    }
-    if (action.type === "pause") {
-      await liveSend("Pause agent", (pc, wc) => pauseAgentOnVault(pc, wc, who, true));
-      return;
-    }
-    if (action.type === "revoke") {
-      await liveSend("Revoke", (pc, wc) => revokeOnVault(pc, wc, who));
-      return;
-    }
-    if (action.type === "x402") {
-      await liveSend("Buy oracle", (pc, wc) => payFromVault(pc, wc, asAddress(DIRECTORY[1].address), wholeToBase(25), "x402"));
-      return;
-    }
-    if (action.type === "pay") {
-      if (action.memo?.startsWith("INV-")) {
-        const inv = ledger.invoices.find((item) => item.id === action.memo);
-        await liveSend(`Fund ${action.memo}`, (pc, wc) => fundInvoiceOnVault(pc, wc, BigInt(inv?.numericId ?? 1)));
-        return;
-      }
-      await liveSend("Pay", (pc, wc) => payFromVault(pc, wc, asAddress(action.payee), wholeToBase(action.amount), action.memo ?? ""));
-      return;
-    }
-    await liveSend("Schedule", (pc, wc) =>
-      createScheduleOnVault(
-        pc,
-        wc,
-        who,
-        asAddress(action.payee),
-        wholeToBase(action.amount),
-        BigInt(Math.max(3600, Math.floor(action.everyMs / 1000))),
-        action.maxRuns,
-        action.memo ?? "recurring",
-      ),
-    );
+    onScheduleYou(action.payee, action.amount, action.everyMs, action.memo ?? "recurring", action.maxRuns);
+    setTab("send");
+    setSendMode("repeat");
   }
 
   const northwindRejected =
     ledger.feed.some((item) => /PayeeNotAllowed/.test(item.detail)) || receipts.some((item) => /PayeeNotAllowed/.test(item.detail));
   const capRejected =
     ledger.feed.some((item) => /Per-transaction/.test(item.detail)) || receipts.some((item) => /PerTxLimitExceeded|Per-transaction/.test(item.detail));
+  const replayRejected = ledger.feed.some((item) => item.title === "Replay rejected") || receipts.some((item) => /already used/.test(item.detail));
 
-  const steps = [
-    { id: "fund", label: "Fund the vault", detail: "1,000 tUSD8", done: !live && (ledger.balance > 0 || ledger.feed.some((f) => f.title.startsWith("Deposited"))), run: () => onDeposit(1000) },
-    { id: "agent", label: "Approve payables-1", detail: "150 per transaction, 400 a day", done: !live && ledger.agents.length > 0, run: () => onRegister() },
-    { id: "invoice", label: "Pay INV-0142", detail: "120 into escrow", done: !live && ledger.invoices[0]?.status !== "open", run: () => onFundInvoice("INV-0142") },
-    { id: "x402", label: "Buy the oracle", detail: "402, 25 tUSD8", done: !live && ledger.x402[0].purchases.length > 0, run: onBuy },
-    { id: "northwind", label: "Try Northwind", detail: "PayeeNotAllowed", done: northwindRejected, run: onNorthwind },
-    { id: "block", label: "Hit the per-tx cap", detail: "180 is refused", done: capRejected, run: onBlock },
-    { id: "revoke", label: "Revoke the agent", detail: "Spend stops immediately", done: !live && ledger.agents.some((a) => !a.active), run: onRevoke },
+  const humanSteps = [
+    {
+      id: "deposit",
+      label: "Add money",
+      detail: "Deposit 1,000 tUSD8",
+      done: !live && (ledger.balance > 0 || ledger.feed.some((item) => item.title.startsWith("Deposited"))),
+      run: () => onDeposit(1000),
+    },
+    {
+      id: "send",
+      label: "Send 5 tUSD8",
+      detail: "To DataRelay, a saved contact",
+      done: !live && ledger.feed.some((item) => item.title === "Sent 5 tUSD8 to DataRelay"),
+      run: () => onSendYou(DIRECTORY[1].address, 5, "tour"),
+    },
+    {
+      id: "invoice",
+      label: "Pay INV-0142",
+      detail: "120 tUSD8 into escrow",
+      done: !live && ledger.invoices.find((item) => item.id === "INV-0142")?.status !== "open",
+      run: () => onPayInvoice("INV-0142"),
+    },
   ];
-  const nextStep = steps.find((s) => !s.done);
+  const agentSteps = [
+    {
+      id: "add",
+      label: "Add payables-1",
+      detail: "150 per payment · 400 a day · Acme Studio + DataRelay",
+      blocked: false,
+      done: !live && ledger.agents.some((item) => item.label === DEFAULT_AGENT.label && item.perTxLimit === 150 && item.dailyLimit === 400),
+      run: () =>
+        addMandate({
+          label: DEFAULT_AGENT.label,
+          address: agent?.address && isHexAddress(agent.address) ? agent.address : DEFAULT_AGENT.address,
+          perTxLimit: 150,
+          dailyLimit: 400,
+          allow: [DIRECTORY[0].address, DIRECTORY[1].address],
+          expiry: 0,
+        }),
+    },
+    {
+      id: "oracle",
+      label: "Buy the DataRelay oracle",
+      detail: "25 tUSD8",
+      blocked: false,
+      done: !live && ledger.x402[0].purchases.length > 0,
+      run: onBuy,
+    },
+    {
+      id: "replay",
+      label: "Replay the proof",
+      detail: "Rejected. One proof, one use.",
+      blocked: false,
+      done: replayRejected,
+      run: onReplay,
+    },
+    { id: "cap", label: "Try 180", detail: "Over the per-payment limit", blocked: true, done: capRejected, run: onBlock },
+    { id: "northwind", label: "Try Northwind", detail: "Not on the allowlist", blocked: true, done: northwindRejected, run: onNorthwind },
+    {
+      id: "revoke",
+      label: "Revoke payables-1",
+      detail: "Spend stops",
+      blocked: false,
+      done: !live && ledger.agents.some((item) => item.label === DEFAULT_AGENT.label && !item.active),
+      run: () => onRevoke(DEFAULT_AGENT.address),
+    },
+  ];
 
-  function connectWallet() {
-    const connector = connectors[0];
-    if (connector) void connect({ connector, chainId });
-  }
+  useEffect(() => {
+    const node = threadRef.current;
+    if (!node) return;
+    node.scrollTop = node.scrollHeight;
+  }, [thread, tab, working]);
 
-  function togglePauseAgent() {
-    if (!agent) return;
-    if (!asRole("owner")) return;
-    if (live) {
-      void liveSend(agent.paused ? "Resume agent" : "Pause agent", (pc, wc) => pauseAgentOnVault(pc, wc, asAddress(agent.address), !agent.paused));
+  function askAgent(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed || working) return;
+    const parsed = parseUtterance(trimmed);
+    const youId = Date.now();
+    setUtterance("");
+    setTab("chat");
+    setWorking(true);
+    setThread((prev) => [...prev, { id: youId, role: "you", text: trimmed }]);
+    const pause = new Promise((resolve) => window.setTimeout(resolve, 780));
+    const reply = (line: string, action?: AgentAction) => {
+      setPreparing(false);
+      setPending(action ?? null);
+      setThread((prev) => [...prev, { id: youId + 1, role: "agent", text: line, action }]);
+      setWorking(false);
+    };
+    if (parsed.error || !parsed.action) {
+      void pause.then(() => reply(parsed.error ?? `${name}, say what you want the agent to do.`));
       return;
     }
-    apply(setPaused(ledger, !agent.paused, at()));
-  }
-
-  function toggleVault() {
-    if (!asRole("owner")) return;
-    if (live) {
-      void liveSend(ledger.globalPaused ? "Resume vault" : "Pause vault", (pc, wc) => pauseVaultOnVault(pc, wc, !ledger.globalPaused));
+    if (parsed.action.type === "balance") {
+      if (live && publicClient) {
+        void Promise.all([pause, readVaultAvailable(publicClient)]).then(([, free]) => {
+          const line =
+            free == null
+              ? "No vault is available on Aevum yet."
+              : `${name}, free on Aevum is ${(Number(free) / 10 ** tusd8Decimals).toLocaleString("en-US", { maximumFractionDigits: tusd8Decimals })} tUSD8.`;
+          reply(line);
+        });
+        return;
+      }
+      void pause.then(() =>
+        reply(
+          `${name}, your balance is ${formatTusd(ledger.balance)} tUSD8. ${formatTusd(available(ledger))} is free.${agent?.active ? ` ${agent.label} can spend inside its mandate.` : " No agent is active."}`,
+        ),
+      );
       return;
     }
-    apply(setGlobalPaused(ledger, !ledger.globalPaused, at()));
+    const action = parsed.action;
+    setPreparing(true);
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.setTimeout(() => reply(`Review this, ${name}. Nothing moves until you approve.`, action), reduce ? 200 : 1600);
   }
 
-  const modeCopy = live
-    ? configured
-      ? `Live on Aevum, chain ${chainId}. Each action is simulated, then sent. A blocked action shows the contract revert. The demo scene is not read.`
-      : `Live on Aevum, chain ${chainId}. The vault address is empty, so sends stop before a transaction. The demo scene is not read.`
-    : demo
-      ? "Demo scene. These balances, agents, schedules, and invoices stay in this browser. They are not Aevum, and a connected wallet does not read them."
-      : "Simulation. This ledger stays on this device. It is not a transaction on Aevum.";
+  function decide(id: number, decision: "approved" | "declined", action?: AgentAction) {
+    if (decision === "approved") {
+      if (!action) return;
+      const gate = checkIntent(action);
+      if (!gate.ok || busy) return;
+      runAction(action);
+      setTab("chat");
+    }
+    setPending(null);
+    setThread((prev) => prev.map((msg) => (msg.id === id ? { ...msg, decision } : msg)));
+  }
 
-  return (
-    <div className="relative min-h-screen bg-abyss text-foam lg:grid lg:grid-cols-[15.5rem_minmax(0,1fr)]">
-      <a href="#vault" className="skip">
-        Skip to vault
-      </a>
-      <aside className="sticky top-0 hidden h-screen flex-col overflow-y-auto border-r border-line bg-panel px-4 py-5 lg:flex">
-        <Brand />
-        <div className="mt-6">
-          <ModeSwitch mode={mode} onChange={setMode} />
-        </div>
-        <RoleSelect role={role} onChange={setRole} />
-        <p className="num mt-3 text-xs text-mist">{clock == null ? "—" : formatClock(clock)}</p>
-        {!live && ledger.offsetMs !== 0 ? (
-          <p className="text-xs text-signal">{demo ? "Demo" : "Simulation"} clock plus {Math.round(ledger.offsetMs / HOUR_MS)} hours</p>
-        ) : null}
-        <nav className="mt-6 flex flex-col gap-1" aria-label="Sections">
-          {NAV.map((item) => (
-            <NavLink key={item.id} {...item} current={tab === item.id} layout="side" />
-          ))}
-        </nav>
-        <div className="mt-auto pt-6">
-          <WalletControls
-            isConnected={isConnected}
-            isPending={isPending}
-            connectors={connectors.length}
-            wallet={wallet}
-            walletChain={walletChain}
-            onConnect={connectWallet}
-            onSwitch={() => void switchChainAsync({ chainId })}
-          />
-        </div>
-      </aside>
+  const liveHold = !live
+    ? null
+    : !isConnected
+      ? configured
+        ? "Connect a wallet to do this on Aevum."
+        : "Connect a wallet. No vault is available on Aevum yet."
+      : !configured
+        ? "No vault is available on Aevum yet."
+        : null;
 
-      <div className="min-w-0">
-        <header className="border-b border-line bg-panel px-4 py-3 lg:hidden">
-          <div className="flex items-center justify-between gap-3">
-            <Brand compact />
-            <WalletControls
-              compact
-              isConnected={isConnected}
-              isPending={isPending}
-              connectors={connectors.length}
-              wallet={wallet}
-              walletChain={walletChain}
-              onConnect={connectWallet}
-              onSwitch={() => void switchChainAsync({ chainId })}
-            />
-          </div>
-          <div className="mt-3 grid grid-cols-[minmax(0,1fr)_8.5rem] gap-2">
-            <ModeSwitch mode={mode} onChange={setMode} compact />
-            <RoleSelect role={role} onChange={setRole} compact />
+  if (surface === "tour") {
+    return (
+      <div className="app-shell">
+        <div className="app-column">
+        <header className="app-header">
+          <div className="app-pad mx-auto flex max-w-3xl items-center justify-between gap-3 py-3">
+            <Link to="/" search={{ tab: "home", mode: "simulation" }} className="flex items-center" aria-label="Float">
+              <Mark />
+            </Link>
+            <Link to="/" search={{ tab: "home", mode: "simulation" }} className={`${ghost} inline-flex items-center`}>
+              Home
+            </Link>
           </div>
         </header>
+        <main className="app-stage">
+          <Tour human={humanSteps} agent={agentSteps} ready={ready} busy={busy} />
+        </main>
+        </div>
+      </div>
+    );
+  }
 
-        <div className="mx-auto w-full max-w-3xl px-4 pt-4 pb-28 lg:px-8 lg:pt-8 lg:pb-12">
-          <p className="text-sm text-mist">{modeCopy}</p>
-          <div aria-live="polite">
-            {busyTitle ? <p className="mt-3 text-sm text-foam">Sending {busyTitle}…</p> : null}
-            {note ? (
-              <div role="status" className="mt-3 flex items-start justify-between gap-3 border border-line bg-panel px-3 py-2">
-                <p className="min-w-0 text-sm text-foam">{note}</p>
-                <button type="button" className="pressable min-h-11 shrink-0 px-2 text-sm text-mist" onClick={() => setNote(null)}>
-                  Dismiss
-                </button>
-              </div>
-            ) : null}
+  if (named === null || !ready || intro) return <BubbleIntro />;
+  if (!named) {
+    return (
+      <Welcome
+        onContinue={(next) => {
+          localStorage.setItem(NAME_KEY, next);
+          setName(next);
+          setNamed(true);
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="app-shell min-h-0">
+      <aside className="fixed inset-y-0 left-0 z-20 hidden w-60 flex-col border-r border-line bg-paper lg:flex">
+        <nav className="flex flex-1 flex-col gap-1 px-3 pt-4" aria-label="Sections">
+          {NAV.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`rail press flex min-h-11 items-center gap-3 rounded-lg px-3 text-sm ${tab === item.id ? "rail-on" : ""}`}
+            >
+              <item.icon className="size-4" aria-hidden="true" />
+              {item.label}
+            </button>
+          ))}
+        </nav>
+      </aside>
+
+      <div className="app-column lg:col-start-2">
+      <header className="app-header">
+        <div className="app-pad mx-auto flex max-w-6xl items-center justify-between gap-3 py-3">
+          <div className="flex min-w-0 items-center" aria-label="Float">
+            <Mark />
           </div>
-          {ledger.globalPaused ? (
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border border-bad bg-panel px-3 py-3">
-              <p className="text-sm text-foam">The vault is paused. Agents cannot spend until you resume it.</p>
-              <Btn tone="desk" variant="danger" disabled={busy} onClick={toggleVault}>
-                Resume vault
-              </Btn>
-            </div>
-          ) : null}
-
-          <main id="vault" className="mt-4" aria-busy={!ready || busy}>
-            {!ready ? (
-              <SkeletonSheet />
-            ) : tab === "home" ? (
-              <HomeSheet
-                ledger={ledger}
-                live={live}
-                demo={demo}
-                isConnected={isConnected}
-                wallet={wallet}
-                walletChain={walletChain}
-                agent={agent}
-                clock={clock}
-                steps={steps}
-                nextId={nextStep?.id}
-                busy={busy}
-                confirming={confirming}
-                onConfirm={setConfirming}
-                onPauseAgent={togglePauseAgent}
-                onRevoke={onRevoke}
-                onTryCap={onBlock}
-              />
-            ) : tab === "send" ? (
-              <SendSheet
-                amount={amount}
-                setAmount={setAmount}
-                busy={busy}
-                live={live}
-                ready={ready}
-                globalPaused={ledger.globalPaused}
-                onDeposit={() => onDeposit()}
-                onWithdraw={onWithdraw}
-                onToggleVault={toggleVault}
-                onAdvance={() => {
-                  setLedger({ ...ledger, offsetMs: ledger.offsetMs + 25 * HOUR_MS });
-                  setNote("Simulation clock jumped 25 hours. Yesterday’s spend has rolled out of the window.");
-                }}
-                confirming={confirming}
-                onConfirm={setConfirming}
-                onReset={() => {
-                  if (demo) {
-                    const next = demoLedger(Date.now());
-                    localStorage.setItem(DEMO_KEY, JSON.stringify(next));
-                    setSlot("demo");
-                    setLedger(next);
-                    setNote("Demo scene restored. The recording ledger is funded again. Chain config is unchanged.");
-                  } else {
-                    localStorage.removeItem(SIM_KEY);
-                    setSlot("sim");
-                    setLedger(freshLedger());
-                    setNote("Sandbox reset. Chain config is unchanged.");
-                  }
-                  setPending(null);
-                  setLastProof(null);
-                }}
-                utterance={utterance}
-                setUtterance={setUtterance}
-                pending={pending}
-                onParse={() => {
-                  const parsed = parseUtterance(utterance);
-                  if (parsed.error || !parsed.action) {
-                    setPending(null);
-                    setNote(parsed.error ?? "Nothing to run.");
-                    return;
-                  }
-                  setPending(parsed.action);
-                  setNote(null);
-                }}
-                onExecute={() => {
-                  if (!pending) return;
-                  runAction(pending);
-                  setPending(null);
-                }}
-                onDismiss={() => setPending(null)}
-                schedAmt={schedAmt}
-                setSchedAmt={setSchedAmt}
-                schedPayee={schedPayee}
-                setSchedPayee={setSchedPayee}
-                schedEvery={schedEvery}
-                setSchedEvery={setSchedEvery}
-                schedules={ledger.schedules}
-                clock={clock}
-                onAddSchedule={() => {
-                  if (!asRole("owner")) return;
-                  const runs = Number(schedEvery) >= 7 * 24 * HOUR_MS ? 12 : 6;
-                  if (live) {
-                    void liveSend("Add schedule", (pc, wc) =>
-                      createScheduleOnVault(
-                        pc,
-                        wc,
-                        asAddress(agent?.address ?? DEFAULT_AGENT.address),
-                        asAddress(schedPayee),
-                        wholeToBase(Number(schedAmt)),
-                        BigInt(Math.floor(Number(schedEvery) / 1000)),
-                        runs,
-                        "recurring",
-                      ),
-                    );
-                    return;
-                  }
-                  apply(
-                    createSchedule(
-                      ledger,
-                      { payee: schedPayee, amount: Number(schedAmt), intervalMs: Number(schedEvery), maxRuns: runs, memo: "recurring", byAgent: false },
-                      at(),
-                    ),
-                  );
-                }}
-                onExecuteSchedule={(id) => {
-                  if (live) {
-                    void liveSend(`Execute #${id}`, (pc, wc) => executeScheduleOnVault(pc, wc, BigInt(id)));
-                    return;
-                  }
-                  apply(executeSchedule(ledger, id, at()));
-                }}
-              />
-            ) : tab === "invoices" ? (
-              <InvoiceSheet
-                ledger={ledger}
-                busy={busy}
-                lastProof={lastProof}
-                onFund={onFundInvoice}
-                onDelivered={(id) => asRole("payee") && apply(markDelivered(ledger, id, at()))}
-                onConfirm={(id) => asRole("owner") && apply(confirmInvoice(ledger, id, at()))}
-                onDispute={(id) => {
-                  asRole(role === "owner" ? "owner" : "payee");
-                  apply(disputeInvoice(ledger, id, at()));
-                }}
-                onPay={(id) => asRole("arbiter") && apply(resolveInvoice(ledger, id, true, at()))}
-                onRefund={(id) => asRole("arbiter") && apply(resolveInvoice(ledger, id, false, at()))}
-                onBuy={onBuy}
-                onReplay={() => lastProof && apply(replayProof(ledger, lastProof, at()))}
-              />
-            ) : tab === "agents" ? (
-              <AgentsSheet
-                agent={agent}
-                schedules={ledger.schedules}
-                perTx={perTx}
-                setPerTx={setPerTx}
-                daily={daily}
-                setDaily={setDaily}
-                expiryDays={expiryDays}
-                setExpiryDays={setExpiryDays}
-                allow={allow}
-                setAllow={setAllow}
-                live={live}
-                ready={ready}
-                busy={busy}
-                clock={clock}
-                globalPaused={ledger.globalPaused}
-                confirming={confirming}
-                onConfirm={setConfirming}
-                onRegister={onRegister}
-                onPause={togglePauseAgent}
-                onRevoke={onRevoke}
-                onTryCap={onBlock}
-              />
-            ) : (
-              <ActivitySheet feed={ledger.feed} receipts={receipts} clock={clock} />
-            )}
-          </main>
-        </div>
-      </div>
-
-      <nav
-        className="fixed inset-x-0 bottom-0 z-20 flex border-t border-line bg-panel px-1 pt-1 lg:hidden"
-        style={{ paddingBottom: "max(0.25rem, env(safe-area-inset-bottom))" }}
-        aria-label="Sections"
-      >
-        {NAV.map((item) => (
-          <NavLink key={item.id} {...item} current={tab === item.id} layout="bar" />
-        ))}
-      </nav>
-    </div>
-  );
-}
-
-function Brand({ compact = false }: { compact?: boolean }) {
-  return (
-    <Link to="/" search={(prev) => ({ tab: "home", mode: prev.mode ?? "simulation" })} className="flex min-w-0 items-center gap-3">
-      <Mark className="size-10 shrink-0" />
-      <span className="min-w-0">
-        <span className="block text-[15px] font-semibold tracking-tight text-foam" translate="no">
-          Float
-        </span>
-        {compact ? null : (
-          <span className="mt-0.5 block text-xs leading-snug text-mist">Give your agents a float, not your keys.</span>
-        )}
-      </span>
-    </Link>
-  );
-}
-
-function ModeSwitch({
-  mode,
-  onChange,
-  compact = false,
-}: {
-  mode: LedgerMode;
-  onChange: (mode: LedgerMode) => void;
-  compact?: boolean;
-}) {
-  const options: { id: LedgerMode; label: string; short: string }[] = [
-    { id: "simulation", label: "Simulation", short: "Sim" },
-    { id: "demo", label: "Demo", short: "Demo" },
-    { id: "live", label: "Live", short: "Live" },
-  ];
-  return (
-    <div role="group" aria-label="Ledger mode" className={compact ? "grid grid-cols-3 gap-1 rounded-md border border-line p-1" : "grid gap-1"}>
-      {options.map((option) => (
-        <button
-          key={option.id}
-          type="button"
-          aria-pressed={mode === option.id}
-          aria-label={option.label}
-          onClick={() => onChange(option.id)}
-          className={`pressable min-h-11 rounded-md px-3 text-sm font-medium ${compact ? "px-1" : "text-left"} ${mode === option.id ? "bg-signal text-signal-ink" : compact ? "text-mist" : "border border-line text-mist"}`}
-        >
-          {compact ? option.short : option.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function RoleSelect({
-  role,
-  onChange,
-  compact = false,
-}: {
-  role: Role;
-  onChange: (role: Role) => void;
-  compact?: boolean;
-}) {
-  return (
-    <label className={`${compact ? "" : "mt-4 block"} text-xs text-mist`}>
-      {compact ? <span className="sr-only">Acting as</span> : "Acting as"}
-      <select
-        name="role"
-        aria-label={compact ? "Acting as" : undefined}
-        className="mt-1 min-h-11 w-full rounded-md border border-line bg-abyss px-2 text-sm text-foam"
-        value={role}
-        onChange={(e) => onChange(e.target.value as Role)}
-      >
-        <option value="owner">Owner</option>
-        <option value="agent">Agent</option>
-        <option value="payee">Payee</option>
-        <option value="arbiter">Arbiter</option>
-      </select>
-    </label>
-  );
-}
-
-function WalletControls({
-  isConnected,
-  isPending,
-  connectors,
-  wallet,
-  walletChain,
-  onConnect,
-  onSwitch,
-  compact = false,
-}: {
-  isConnected: boolean;
-  isPending: boolean;
-  connectors: number;
-  wallet?: string;
-  walletChain?: number;
-  onConnect: () => void;
-  onSwitch: () => void;
-  compact?: boolean;
-}) {
-  if (!isConnected && connectors === 0) {
-    return (
-      <div>
-        <Btn tone="desk" variant="secondary" disabled className={compact ? "px-3" : "w-full"}>
-          No wallet in this browser
-        </Btn>
-        {compact ? null : <p className="mt-2 text-xs text-mist">Install a wallet that injects into this browser, then connect.</p>}
-      </div>
-    );
-  }
-  if (!isConnected) {
-    return (
-      <Btn tone="desk" disabled={isPending} onClick={onConnect} className={compact ? "px-3" : "w-full"}>
-        {isPending ? "Connecting…" : "Connect wallet"}
-      </Btn>
-    );
-  }
-  return (
-    <div className={compact ? "text-right" : ""}>
-      <p className="font-mono text-xs text-foam" translate="no">
-        {shortAddr(wallet ?? "")}
-      </p>
-      <p className="text-xs text-mist">Chain {walletChain ?? "unknown"}</p>
-      {walletChain !== chainId ? (
-        <Btn tone="desk" variant="secondary" className="mt-2 w-full" onClick={onSwitch}>
-          Switch to Aevum
-        </Btn>
-      ) : null}
-    </div>
-  );
-}
-
-function SkeletonSheet() {
-  return (
-    <Sheet label="Loading the vault">
-      <div className="skeleton h-4 w-28 rounded-sm" />
-      <div className="skeleton mt-4 h-12 w-48 rounded-sm" />
-      <div className="mt-6 grid grid-cols-2 gap-4">
-        <div className="skeleton h-12 rounded-sm" />
-        <div className="skeleton h-12 rounded-sm" />
-      </div>
-      <div className="skeleton mt-8 h-24 rounded-sm" />
-      <p className="sr-only">Loading the vault…</p>
-    </Sheet>
-  );
-}
-
-function HomeSheet(props: {
-  ledger: Ledger;
-  live: boolean;
-  demo: boolean;
-  isConnected: boolean;
-  wallet?: string;
-  walletChain?: number;
-  agent: Agent | undefined;
-  clock: number | null;
-  steps: { id: string; label: string; detail: string; done: boolean; run: () => void }[];
-  nextId?: string;
-  busy: boolean;
-  confirming: Confirm;
-  onConfirm: (value: Confirm) => void;
-  onPauseAgent: () => void;
-  onRevoke: () => void;
-  onTryCap: () => void;
-}) {
-  const { ledger, live, demo, isConnected, wallet, walletChain, agent } = props;
-  const walletLine = demo
-    ? "Demo scene on this device. These figures are not an Aevum balance."
-    : live
-      ? isConnected
-        ? `Wallet ${shortAddr(wallet ?? "")}, chain ${walletChain ?? "unknown"}. This figure is the sandbox ledger, not the contract balance.`
-        : "No wallet connected. This figure is the sandbox ledger, not the contract balance."
-      : "Sandbox ledger on this device.";
-
-  return (
-    <Sheet>
-      <h1 className="text-sm font-medium text-slip-muted">Vault balance</h1>
-      <p className="num mt-2 text-5xl font-semibold tracking-tight text-ink sm:text-6xl">{money(ledger.balance)}</p>
-      <p className="mt-1 text-sm text-slip-muted" translate="no">
-        tUSD8
-      </p>
-      <dl className="mt-6 flex gap-10 border-t border-line-slip pt-4">
-        <div>
-          <dt className="text-sm text-slip-muted">Free</dt>
-          <dd className="num text-xl font-medium text-ink">{money(available(ledger))}</dd>
-        </div>
-        <div>
-          <dt className="text-sm text-slip-muted">Reserved</dt>
-          <dd className="num text-xl font-medium text-ink">{money(ledger.reserved)}</dd>
-        </div>
-      </dl>
-      <p className="mt-4 text-sm text-slip-muted">{walletLine}</p>
-
-      <Rule title="Mandate">
-        <Mandate
-          agent={agent}
-          clock={props.clock}
-          globalPaused={ledger.globalPaused}
-          busy={props.busy}
-          confirming={props.confirming}
-          onConfirm={props.onConfirm}
-          onPauseAgent={props.onPauseAgent}
-          onRevoke={props.onRevoke}
-          onTryCap={props.onTryCap}
-          schedules={ledger.schedules}
-          invite
-        />
-      </Rule>
-
-      <Rule title="Operator path">
-        <ol>
-          {props.steps.map((step, index) => {
-            const current = step.id === props.nextId;
-            return (
-              <li key={step.id} className="flex items-center justify-between gap-3 border-b border-line-slip py-3 last:border-b-0">
-                <div className="min-w-0">
-                  <p className={`text-sm ${step.done ? "text-slip-muted" : "text-ink"}`}>
-                    <span className="num mr-2 inline-block w-4 text-slip-muted">{index + 1}</span>
-                    {step.label}
-                  </p>
-                  <p className="truncate pl-6 text-xs text-slip-muted">{step.detail}</p>
-                </div>
-                {step.done ? <span className="text-sm font-medium text-good-ink">Done</span> : null}
-                {current ? (
-                  <Btn disabled={props.busy} onClick={step.run} aria-label={`Run ${step.label}`}>
-                    Run
-                  </Btn>
-                ) : null}
-              </li>
-            );
-          })}
-        </ol>
-      </Rule>
-
-      <Rule title="Network">
-        <dl className="space-y-2 font-mono text-xs">
-          <ConfigRow k="Chain" v={String(chainId)} />
-          <ConfigRow k="RPC" v={rpcUrl} />
-          <ConfigRow k="Token" v={`${tusd8}, ${tusd8Decimals} decimals`} />
-          <ConfigRow k="Vault" v={contracts.vault || "Not deployed"} />
-          <ConfigRow k="Escrow" v={contracts.escrow || "Not deployed"} />
-          <ConfigRow k="Router" v={contracts.router || "Not deployed"} />
-          <ConfigRow k="Auth" v={contracts.auth || "Not deployed"} />
-        </dl>
-        <p className="mt-3 text-sm text-slip-muted">
-          {configured
-            ? "The vault address is set. Live mode writes to that contract."
-            : "Chain settings are loaded. Deploy the contracts, then record the addresses in the SDK config. Live mode will not invent a transaction."}
-        </p>
-        <p className="mt-2 flex flex-wrap gap-4 text-sm">
-          <a className="text-ink underline decoration-line-slip underline-offset-4" href={explorerUrl} target="_blank" rel="noreferrer">
-            Explorer
-          </a>
-          <a className="text-ink underline decoration-line-slip underline-offset-4" href={faucetUrl} target="_blank" rel="noreferrer">
-            Faucet
-          </a>
-        </p>
-      </Rule>
-    </Sheet>
-  );
-}
-
-function Mandate({
-  agent,
-  clock,
-  globalPaused,
-  busy,
-  confirming,
-  onConfirm,
-  onPauseAgent,
-  onRevoke,
-  onTryCap,
-  schedules,
-  ledgerPaused,
-  invite = false,
-}: {
-  agent: Agent | undefined;
-  schedules: Ledger["schedules"];
-  clock: number | null;
-  globalPaused?: boolean;
-  ledgerPaused?: boolean;
-  busy: boolean;
-  confirming: Confirm;
-  onConfirm: (value: Confirm) => void;
-  onPauseAgent: () => void;
-  onRevoke: () => void;
-  onTryCap: () => void;
-  invite?: boolean;
-}) {
-  const paused = globalPaused ?? ledgerPaused ?? false;
-  if (!agent) {
-    return (
-      <div>
-        <Empty title="No agent can spend yet.">
-          Approve payables-1 with a per-transaction cap, a daily limit, and an allowlist. Pause or revoke that right whenever you want the key to stop.
-        </Empty>
-        {invite ? (
-          <Link to="/" search={(prev) => ({ tab: "agents", mode: prev.mode ?? "simulation" })} className="pressable btn-slip mt-3 inline-flex min-h-11 items-center rounded-md border border-line-slip px-4 text-sm font-medium text-ink">
-            Approve an agent
-          </Link>
-        ) : null}
-      </div>
-    );
-  }
-  const expired = agent.expiry !== 0 && clock != null && clock > agent.expiry;
-  const usage = clock == null ? null : dailyUsage(agent, schedules, clock);
-  const state = agentState(agent, paused, clock);
-  const calm = state === "Can spend";
-  return (
-    <div>
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="text-sm font-medium text-ink" translate="no">
-            {agent.label}
-          </p>
-          <p className="font-mono text-xs text-slip-muted" translate="no">
-            {shortAddr(agent.address)}
-          </p>
-        </div>
-        <p className={`text-sm font-medium ${calm ? "text-good-ink" : "text-bad-ink"}`}>{state}</p>
-      </div>
-      {usage ? (
-        <div className="mt-4">
-          <DailyGauge
-            spent={usage.spent}
-            reserved={usage.reserved}
-            remaining={usage.remaining}
-            limit={usage.limit}
-            cap={agent.perTxLimit}
-            pressure={usage.pressure}
-          />
-        </div>
-      ) : (
-        <p className="mt-4 text-sm text-slip-muted">Waiting for the clock…</p>
-      )}
-      <dl className="mt-4 grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
-        <div>
-          <dt className="text-slip-muted">Per transaction</dt>
-          <dd className="num font-medium text-ink">{money(agent.perTxLimit)}</dd>
-        </div>
-        <div>
-          <dt className="text-slip-muted">Daily limit</dt>
-          <dd className="num font-medium text-ink">{money(agent.dailyLimit)}</dd>
-        </div>
-        <div>
-          <dt className="text-slip-muted">Expiry</dt>
-          <dd className={`font-medium ${expired ? "text-bad-ink" : "text-ink"}`}>
-            {agent.expiry === 0 ? "No expiry" : expired ? `Expired ${formatDay(agent.expiry)}` : formatDay(agent.expiry)}
-          </dd>
-        </div>
-      </dl>
-      <p className="mt-3 text-sm text-slip-muted">
-        Allowlist: {agent.allowAny ? "any payee" : agent.allow.map((item) => labelOf(item)).join(", ") || "empty"}
-      </p>
-      {clock != null && agent.active ? (
-        <p className="mt-2 text-sm text-ink">
-        {(() => {
-          const reason = explainPolicy(agent, DIRECTORY[0].address, 180, clock, paused);
-          return reason ? `180 tUSD8 to Acme would be refused. ${reason}` : "180 tUSD8 to Acme would clear.";
-        })()}
-      </p>
-      ) : null}
-      <div className="mt-4 flex flex-wrap gap-2">
-        <Btn variant="secondary" disabled={!agent.active || busy} onClick={onPauseAgent}>
-          {agent.paused ? "Resume agent" : "Pause agent"}
-        </Btn>
-        {confirming === "revoke" ? (
-          <>
-            <Btn
-              variant="danger"
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className={isConnected && walletChain === chainId ? iconBtn : "press grid size-11 shrink-0 place-items-center rounded-lg bg-seal text-on-seal shadow-plane"}
+              disabled={isPending}
+              aria-label={!isConnected ? "Connect wallet" : walletChain !== chainId ? "Switch network" : shortAddr(wallet ?? "Wallet")}
               onClick={() => {
-                onConfirm(null);
-                onRevoke();
+                if (!isConnected) {
+                  setWalletsOpen(true);
+                  return;
+                }
+                if (walletChain !== chainId) void openAevum();
               }}
             >
-              Confirm revoke
-            </Btn>
-            <Btn variant="secondary" onClick={() => onConfirm(null)}>
-              Cancel
-            </Btn>
-          </>
-        ) : (
-          <Btn variant="danger" disabled={!agent.active} onClick={() => onConfirm("revoke")}>
-            Revoke agent
-          </Btn>
-        )}
-        <Btn variant="secondary" disabled={busy} onClick={onTryCap}>
-          Try 180 tUSD8
-        </Btn>
-      </div>
-    </div>
-  );
-}
-
-function ConfigRow({ k, v }: { k: string; v: string }) {
-  return (
-    <div className="flex items-baseline justify-between gap-3 border-b border-line-slip py-1.5">
-      <dt className="font-sans text-slip-muted">{k}</dt>
-      <dd className="min-w-0 truncate text-ink" translate="no">
-        {v || "—"}
-      </dd>
-    </div>
-  );
-}
-
-function SendSheet(props: {
-  amount: string;
-  setAmount: (value: string) => void;
-  busy: boolean;
-  live: boolean;
-  ready: boolean;
-  globalPaused: boolean;
-  onDeposit: () => void;
-  onWithdraw: () => void;
-  onToggleVault: () => void;
-  onAdvance: () => void;
-  confirming: Confirm;
-  onConfirm: (value: Confirm) => void;
-  onReset: () => void;
-  utterance: string;
-  setUtterance: (value: string) => void;
-  pending: AgentAction | null;
-  onParse: () => void;
-  onExecute: () => void;
-  onDismiss: () => void;
-  schedAmt: string;
-  setSchedAmt: (value: string) => void;
-  schedPayee: string;
-  setSchedPayee: (value: string) => void;
-  schedEvery: string;
-  setSchedEvery: (value: string) => void;
-  schedules: Ledger["schedules"];
-  clock: number | null;
-  onAddSchedule: () => void;
-  onExecuteSchedule: (id: number) => void;
-}) {
-  return (
-    <Sheet>
-      <h1 className="text-2xl font-semibold tracking-tight text-ink">Send</h1>
-      <p className="mt-1 text-sm text-slip-muted">Move tUSD8 in or out, or tell the agent what to pay. The vault still enforces the mandate.</p>
-      <Rule title="Move funds">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-          <div className="min-w-0 flex-1">
-            <Field id="amount" label="Amount">
-              <input
-                id="amount"
-                name="amount"
-                inputMode="numeric"
-                autoComplete="off"
-                className={fieldClass}
-                value={props.amount}
-                onChange={(e) => props.setAmount(e.target.value.replace(/[^\d]/g, ""))}
-              />
-            </Field>
+              <Wallet className="size-4" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              aria-pressed={demo}
+              className={demo ? "press min-h-11 rounded-lg bg-seal px-3 text-sm font-medium text-on-seal" : `${ghost} min-h-11 px-3`}
+              onClick={() => void navigate({ to: "/", search: { tab: "home", mode: demo ? "simulation" : "demo" } })}
+            >
+              Demo
+            </button>
+            <button type="button" className={iconBtn} aria-label="Settings" onClick={() => setSettingsOpen(true)}>
+              <Settings className="size-4" aria-hidden="true" />
+            </button>
           </div>
-          <Btn disabled={!props.ready || props.busy} onClick={props.onDeposit}>
-            Deposit
-          </Btn>
-          <Btn variant="secondary" disabled={!props.ready || props.busy} onClick={props.onWithdraw}>
-            Withdraw
-          </Btn>
         </div>
-      </Rule>
-      <Rule title="Tell the agent">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            props.onParse();
-          }}
-        >
-          <Field id="ask" label="Sentence">
-            <input
-              id="ask"
-              name="utterance"
-              autoComplete="off"
-              spellCheck={false}
-              className={fieldClass}
-              value={props.utterance}
-              placeholder="pay Acme Studio 120 tUSD8…"
-              onChange={(e) => props.setUtterance(e.target.value)}
-            />
-          </Field>
-          <Btn type="submit" className="mt-3">
-            Parse intent
-          </Btn>
-        </form>
-        {props.pending ? (
-          <div className="mt-4 border border-line-slip bg-field p-3">
-            <p className="text-sm text-slip-muted">Parsed intent. A model cannot submit this. Execute uses the same policy path as the buttons.</p>
-            <pre className="mt-2 overflow-x-auto font-mono text-xs text-ink">{JSON.stringify(props.pending, null, 2)}</pre>
-            <p className="mt-2 text-sm text-ink">{describeAction(props.pending)}</p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Btn onClick={props.onExecute}>Execute</Btn>
-              <Btn variant="secondary" onClick={props.onDismiss}>
-                Dismiss
-              </Btn>
+      </header>
+
+      {demo ? (
+        <div className="border-b border-line bg-surface">
+          <p className="mx-auto max-w-3xl px-4 py-2 text-sm text-ink">Demo scene. These balances stay in this browser. They are not Aevum, and a connected wallet does not read them.</p>
+        </div>
+      ) : null}
+
+      {note ? (
+        <div className="border-b border-line bg-surface">
+          <p className="mx-auto max-w-3xl px-4 py-2 text-sm text-ink">{note}</p>
+        </div>
+      ) : null}
+
+      <main className={`app-stage ${tab === "chat" ? "app-stage-chat" : ""}`}>
+        {tab === "chat" ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="flex items-baseline justify-between gap-3 py-2">
+              <p className="text-sm text-muted">Free to spend</p>
+              <button type="button" className="press font-mono text-sm text-ink" onClick={() => setTab("home")}>
+                {formatTusd(available(ledger))} tUSD8
+              </button>
             </div>
+            <div ref={threadRef} className="thread-scroll flex flex-1 flex-col gap-4 overflow-y-auto py-4">
+              {thread.length === 0 ? (
+                <div className="flex flex-1 flex-col items-center justify-center px-2 text-center">
+                  <Mark />
+                  <h1 className="mt-4 font-display text-2xl font-medium tracking-display">{name}, what should your agent pay?</h1>
+                  <p className="mt-2 max-w-sm text-sm text-muted">Ask about Float, or tell it who to pay. Nothing moves until you approve.</p>
+                  <div className="mt-6 flex flex-wrap justify-center gap-2">
+                    {["What is Float?", "What’s my balance?", "Send 5 tUSD8 to DataRelay"].map((prompt) => (
+                      <button key={prompt} type="button" className={ghost} onClick={() => askAgent(prompt)}>
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                thread.map((msg) => {
+                  const gate = msg.action ? checkIntent(msg.action) : null;
+                  const open = !!msg.action && pending === msg.action && !msg.decision;
+                  return (
+                    <div key={msg.id} className={`msg-in flex ${msg.role === "you" ? "justify-end" : "justify-start"}`}>
+                      <div className={msg.role === "you" ? "max-w-[85%]" : "max-w-[85%]"}>
+                        {msg.role === "agent" ? (
+                          <div className="mb-1 flex items-center gap-2 text-xs text-muted">
+                            <Mark size="sm" />
+                          </div>
+                        ) : null}
+                        <div className={msg.role === "you" ? "bubble-you px-4 py-3 text-sm" : "text-sm text-ink"}>
+                          <p>{msg.text}</p>
+                        </div>
+                        {msg.action && gate ? (
+                          <div className="review mt-2 text-ink">
+                            <p className="text-xs font-medium text-muted">Review</p>
+                            {msg.action.type === "pay" || msg.action.type === "schedule" ? (
+                              <>
+                                <p className="mt-1 font-display text-2xl font-medium tracking-display">{formatTusd(msg.action.amount)}</p>
+                                <p className="text-sm">To {labelOf(msg.action.payee)}</p>
+                              </>
+                            ) : (
+                              <p className="mt-1 text-sm">{describeAction(msg.action)}</p>
+                            )}
+                            <p className={`mt-2 text-sm ${gate.ok ? "text-treasury" : "text-stamp"}`}>{gate.line}</p>
+                            {open ? (
+                              <div className="mt-3 flex flex-wrap gap-2">
+                                <button type="button" className={primary} disabled={!gate.ok || busy} onClick={() => decide(msg.id, "approved", msg.action)}>
+                                  Approve
+                                </button>
+                                <button type="button" className={ghost} onClick={() => decide(msg.id, "declined")}>
+                                  Not now
+                                </button>
+                              </div>
+                            ) : (
+                              <p className={`mt-3 text-sm ${msg.decision === "approved" ? "text-treasury" : "text-muted"}`}>
+                                {msg.decision === "approved" ? "Approved" : msg.decision === "declined" ? "Not now" : "Not approved"}
+                              </p>
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+              {working ? (
+                <div className="msg-in flex justify-start">
+                  <div>
+                    <div className="mb-1 flex items-center gap-2">
+                      <Mark size="sm" />
+                    </div>
+                    <div className="work-bubbles" role="status" aria-label="Agent is working">
+                      <span />
+                      <span />
+                      <span />
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+            <form
+              className="composer mb-1"
+              onSubmit={(event) => {
+                event.preventDefault();
+                askAgent(utterance);
+              }}
+            >
+              <label className="sr-only" htmlFor="agent-composer">
+                Message your agent
+              </label>
+              <input
+                id="agent-composer"
+                ref={composerRef}
+                className="min-w-0 flex-1 bg-transparent px-3 font-sans text-sm text-ink outline-none"
+                value={utterance}
+                onChange={(event) => setUtterance(event.target.value)}
+                placeholder="Message your agent"
+              />
+              <button type="submit" className={`${primary} grid size-11 place-items-center px-0`} disabled={!utterance.trim()} aria-label="Send">
+                <ArrowUp className="size-4" aria-hidden="true" />
+              </button>
+            </form>
           </div>
         ) : null}
-      </Rule>
-      <Rule title="Schedules">
-        <p className="text-sm text-slip-muted">A keeper calls execute when a payment is due. A late call pays once, then waits a full interval. Missed runs are not caught up.</p>
-        <div className="mt-3 grid gap-2 sm:grid-cols-3">
-          <Field id="sched-amt" label="Amount">
-            <input id="sched-amt" name="schedule-amount" inputMode="numeric" autoComplete="off" className={fieldClass} value={props.schedAmt} onChange={(e) => props.setSchedAmt(e.target.value.replace(/[^\d]/g, ""))} />
-          </Field>
-          <Field id="sched-payee" label="Payee">
-            <select id="sched-payee" name="schedule-payee" className={fieldClass} value={props.schedPayee} onChange={(e) => props.setSchedPayee(e.target.value)}>
-              {DIRECTORY.map((entry) => (
-                <option key={entry.address} value={entry.address}>
-                  {entry.label}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field id="sched-every" label="Every">
-            <select id="sched-every" name="schedule-every" className={fieldClass} value={props.schedEvery} onChange={(e) => props.setSchedEvery(e.target.value)}>
-              <option value={String(HOUR_MS)}>Hour</option>
-              <option value={String(24 * HOUR_MS)}>Day</option>
-              <option value={String(7 * 24 * HOUR_MS)}>Week</option>
-            </select>
-          </Field>
-        </div>
-        <Btn className="mt-3" disabled={!props.ready || props.busy} onClick={props.onAddSchedule}>
-          Add schedule
-        </Btn>
-        <ul className="mt-4">
-          {props.schedules.length === 0 ? (
-            <li>
-              <Empty title="No schedules.">Add one when a payee should be paid on a clock, inside the same caps.</Empty>
-            </li>
-          ) : null}
-          {props.schedules.map((item) => (
-            <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-line-slip py-3">
-              <div className="min-w-0">
-                <p className="text-sm text-ink">
-                  #{item.id}, {money(item.amount)} tUSD8 to {labelOf(item.payee)}
-                </p>
-                <p className="font-mono text-xs text-slip-muted">
-                  {item.runs} of {item.maxRuns}, {item.active ? "active" : "closed"}
-                  {props.clock != null && item.active ? `, next ${formatDay(item.nextRun)}` : ""}
-                </p>
+
+        {tab === "home" ? (
+          <div className="stage space-y-5">
+            <Cheque balance={ledger.balance} free={available(ledger)} reserved={ledger.reserved} account={account} />
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <Quick icon={ArrowUpRight} label="Send" hint="Move tUSD8" primary onClick={() => { setSendMode("once"); setReview(null); setTab("send"); }} />
+              <Quick icon={FileText} label="Request" hint="New invoice" onClick={() => { setShowRequest(true); setTab("invoices"); }} />
+              <Quick icon={Wallet} label="Invoice" hint="Pay or release" onClick={() => setTab("invoices")} />
+              <Quick icon={Repeat} label="Schedule" hint="Repeat a send" onClick={() => { setSendMode("repeat"); setReview(null); setTab("send"); }} />
+            </div>
+            {ledger.agents.length > 0 && agent ? (
+              <section className="plane space-y-3 p-4">
+                <button type="button" className="flex w-full items-center gap-3 text-left" onClick={() => setTab("agents")}>
+                  <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-surface-2 text-ink">
+                    <Bot className="size-4" aria-hidden="true" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-display text-base font-medium tracking-display">{agent.label}</span>
+                    <span className="block text-xs text-muted">{agent.active && !agent.paused ? "Can spend" : agent.paused ? "Paused" : "Stopped"}</span>
+                  </span>
+                </button>
+                {clock != null ? <DailyLimit agent={agent} schedules={ledger.schedules} now={clock} /> : null}
+              </section>
+            ) : null}
+            <section>
+              <h2 className="font-display text-base font-medium tracking-display">Recent activity</h2>
+              <div className="mt-2">
+                <Feed
+                  feed={ledger.feed.slice(0, 4)}
+                  clock={clock}
+                  onEmpty={() => {
+                    setSendMode("once");
+                    setReview(null);
+                    setTab("send");
+                  }}
+                />
               </div>
-              {item.active ? (
-                <Btn variant="secondary" disabled={props.busy} onClick={() => props.onExecuteSchedule(item.id)}>
-                  Execute schedule
-                </Btn>
+            </section>
+          </div>
+        ) : null}
+
+        {tab === "send" ? (
+          <div className="stage">
+          <SendPanel
+            mode={sendMode}
+            setMode={setSendMode}
+            contact={contact}
+            setContact={setContact}
+            customPayee={customPayee}
+            setCustomPayee={setCustomPayee}
+            sendAmt={sendAmt}
+            setSendAmt={setSendAmt}
+            memo={memo}
+            setMemo={setMemo}
+            review={review}
+            busy={busy || !ready}
+            hold={liveHold}
+            schedules={ledger.schedules}
+            onReview={() => {
+              const payee = resolveRecipient();
+              const amount = Number(sendAmt);
+              if (!payee) {
+                setNote("Pick a saved contact or paste a full address.");
+                return;
+              }
+              if (!Number.isInteger(amount) || amount <= 0) {
+                setNote("Enter a whole number of tUSD8.");
+                return;
+              }
+              setPreparing(true);
+              const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+              window.setTimeout(() => {
+                setReview({ payee, amount, memo: memo.trim(), repeat: sendMode === "repeat" });
+                setPreparing(false);
+              }, reduce ? 200 : 1600);
+            }}
+            onBack={() => setReview(null)}
+            onConfirm={(every) => {
+              if (!review) return;
+              if (review.repeat) onScheduleYou(review.payee, review.amount, every, review.memo);
+              else onSendYou(review.payee, review.amount, review.memo);
+              setReview(null);
+              setTab("activity");
+            }}
+            onExecute={(id) => {
+              if (live) {
+                const due = ledger.schedules.find((item) => item.id === id);
+                void liveSend(`Send schedule #${id}`, (pc, wc) => executeScheduleOnVault(pc, wc, BigInt(id)), {
+                  amount: due?.amount,
+                  who: due ? labelOf(due.payee) : undefined,
+                });
+                return;
+              }
+              apply(executeSchedule(ledger, id, at()));
+            }}
+            onCancel={(id) => {
+              if (live) {
+                record({ ok: false, title: "Cancel", detail: "Cancel it on Aevum.", hashes: [] });
+                return;
+              }
+              apply(cancelSchedule(ledger, id, at()));
+            }}
+          />
+          </div>
+        ) : null}
+
+        {tab === "invoices" ? (
+          <div className="stage space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <h2 className="font-display text-xl font-medium tracking-display">Invoices</h2>
+              {ledger.invoices.length > 0 ? (
+                <div className="text-right">
+                  <button type="button" className={primary} disabled={!!liveHold} title={liveHold ?? undefined} onClick={() => setShowRequest((open) => !open)}>
+                    {showRequest ? "Close" : "Request"}
+                  </button>
+                  {liveHold ? <p className="mt-1 max-w-48 text-xs text-muted">{liveHold}</p> : null}
+                </div>
               ) : null}
+            </div>
+            {showRequest ? (
+              <section className="plane space-y-3 p-4">
+                <label className="block text-sm">
+                  Who
+                  <select className={`${field} mt-1`} value={draftPayee} onChange={(e) => setDraftPayee(e.target.value)}>
+                    {DIRECTORY.map((item) => (
+                      <option key={item.address} value={item.address}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block text-sm">
+                  Amount
+                  <input className={`${field} mt-1`} inputMode="numeric" value={draftAmt} onChange={(e) => setDraftAmt(digits(e.target.value))} />
+                </label>
+                <label className="block text-sm">
+                  For
+                  <input className={`${field} mt-1`} value={draftMemo} onChange={(e) => setDraftMemo(e.target.value)} />
+                </label>
+                <button
+                  type="button"
+                  className={primary}
+                  disabled={!!liveHold || !draftAmt}
+                  title={liveHold ?? undefined}
+                  onClick={() => {
+                    if (live) {
+                      setNote("The payee opens this on Aevum.");
+                      return;
+                    }
+                    apply(
+                      openInvoice(
+                        ledger,
+                        { id: `BILL-${Date.now().toString(36).toUpperCase()}`, payee: draftPayee, amount: Number(draftAmt), metadata: draftMemo.trim() || labelOf(draftPayee) },
+                        at(),
+                      ),
+                    );
+                    setDraftMemo("");
+                    setShowRequest(false);
+                  }}
+                >
+                  Request
+                </button>
+              </section>
+            ) : null}
+            {ledger.invoices.length === 0 && !showRequest ? (
+              <div className="py-6">
+                <p className="text-sm text-muted">No invoices yet</p>
+                <button type="button" className={`${primary} mt-3`} disabled={!!liveHold} title={liveHold ?? undefined} onClick={() => setShowRequest(true)}>
+                  Request
+                </button>
+                {liveHold ? <p className="mt-2 text-xs text-muted">{liveHold}</p> : null}
+              </div>
+            ) : (
+            <ul className="space-y-3">
+              {ledger.invoices.map((inv) => {
+                const done = inv.status === "released" || inv.status === "refunded";
+                const outcome = inv.status === "released" ? "Paid" : inv.status === "refunded" ? "Returned" : null;
+                return (
+                <li key={inv.id} className="plane p-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <Face name={labelOf(inv.payee)} />
+                      <div className="min-w-0">
+                        <p className="font-display text-lg font-medium tracking-display">{labelOf(inv.payee)}</p>
+                        <p className="truncate text-sm text-muted">{inv.metadata}</p>
+                        {outcome ? <p className="mt-1 text-sm text-ink">{outcome}</p> : null}
+                      </div>
+                    </div>
+                    <p className={`flex items-center gap-2 font-display text-2xl font-medium tracking-display ${done ? "text-muted" : "text-ink"}`}>
+                      <TokenIcon />
+                      {formatTusd(inv.amount)}
+                    </p>
+                  </div>
+                  {done ? null : (
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {inv.status === "open" ? (
+                      <button type="button" className={primary} disabled={!!liveHold || busy} title={liveHold ?? undefined} onClick={() => onPayInvoice(inv.id)}>
+                        Pay
+                      </button>
+                    ) : null}
+                    {inv.status === "funded" || inv.status === "delivered" ? (
+                      <button
+                        type="button"
+                        className={primary}
+                        disabled={busy}
+                        onClick={() => {
+                          const marked = inv.status === "funded" ? markDelivered(ledger, inv.id, at()) : { ok: true as const, ledger };
+                          if (!marked.ok) {
+                            apply(marked);
+                            return;
+                          }
+                          apply(confirmInvoice(marked.ledger, inv.id, at()));
+                        }}
+                      >
+                        Release
+                      </button>
+                    ) : null}
+                    {inv.status === "funded" || inv.status === "delivered" ? (
+                      <button type="button" className={ghost} disabled={busy} onClick={() => apply(disputeInvoice(ledger, inv.id, at()))}>
+                        Problem
+                      </button>
+                    ) : null}
+                    {inv.status === "disputed" ? (
+                      <>
+                        <button type="button" className={primary} disabled={busy} onClick={() => apply(resolveInvoice(ledger, inv.id, true, at()))}>
+                          Pay them
+                        </button>
+                        <button type="button" className={ghost} disabled={busy} onClick={() => apply(resolveInvoice(ledger, inv.id, false, at()))}>
+                          Refund
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+                  )}
+                </li>
+                );
+              })}
+            </ul>
+            )}
+          </div>
+        ) : null}
+
+        {tab === "agents" ? (
+          <div className="stage space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="font-display text-xl font-medium tracking-display">Agents</h2>
+              </div>
+              {ledger.agents.length > 0 ? (
+                <div className="text-right">
+                  <button type="button" className={primary} disabled={!!liveHold || busy} title={liveHold ?? undefined} onClick={() => setShowAdd((open) => !open)}>
+                    {showAdd ? "Close" : "Add agent"}
+                  </button>
+                  {liveHold ? <p className="mt-1 max-w-48 text-xs text-muted">{liveHold}</p> : null}
+                </div>
+              ) : null}
+            </div>
+            {showAdd ? (
+              <section className="plane p-4">
+                <h3 className="text-sm font-medium">New mandate</h3>
+                <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                  <label className="text-xs text-muted">
+                    Name
+                    <input className={`${field} mt-1`} value={agentLabel} onChange={(e) => setAgentLabel(e.target.value)} />
+                  </label>
+                  <label className="text-xs text-muted">
+                    Address
+                    <input className={`${field} mt-1`} value={agentAddr} onChange={(e) => setAgentAddr(e.target.value)} />
+                  </label>
+                  <label className="text-xs text-muted">
+                    Per payment
+                    <input className={`${field} mt-1`} inputMode="numeric" value={perTx} onChange={(e) => setPerTx(digits(e.target.value))} />
+                  </label>
+                  <label className="text-xs text-muted">
+                    Daily limit
+                    <input className={`${field} mt-1`} inputMode="numeric" value={daily} onChange={(e) => setDaily(digits(e.target.value))} />
+                  </label>
+                  <label className="text-xs text-muted sm:col-span-2">
+                    Expires in days (blank = none)
+                    <input className={`${field} mt-1`} inputMode="numeric" value={expiryDays} onChange={(e) => setExpiryDays(digits(e.target.value))} />
+                  </label>
+                </div>
+                <p className="mt-3 text-xs text-muted">Payee allowlist</p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {DIRECTORY.map((item) => {
+                    const on = allow.includes(item.address);
+                    return (
+                      <button
+                        key={item.address}
+                        type="button"
+                        aria-pressed={on}
+                        onClick={() => setAllow(on ? allow.filter((entry) => entry !== item.address) : [...allow, item.address])}
+                        className={`min-h-11 rounded-lg border px-3 text-sm ${on ? "border-seal bg-seal text-on-seal" : "border-line text-ink"}`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button type="button" className={`${primary} mt-3`} disabled={!ready || busy || !!liveHold} title={liveHold ?? undefined} onClick={() => addMandate()}>
+                  Create mandate
+                </button>
+                {agentError ? <p className="mt-2 text-xs text-stamp">{agentError}</p> : null}
+                {liveHold ? <p className="mt-2 text-xs text-muted">{liveHold}</p> : null}
+              </section>
+            ) : null}
+            {ledger.agents.length === 0 && !showAdd ? (
+              <div className="py-6">
+                <p className="text-sm text-muted">No agents yet</p>
+                <button type="button" className={`${primary} mt-3`} disabled={!!liveHold || busy} title={liveHold ?? undefined} onClick={() => setShowAdd(true)}>
+                  Add agent
+                </button>
+                {liveHold ? <p className="mt-2 text-xs text-muted">{liveHold}</p> : null}
+              </div>
+            ) : ledger.agents.length === 0 ? null : (
+              ledger.agents.map((item) => {
+                const key = item.address.toLowerCase();
+                const known = key in vaultAgents;
+                const approved = vaultAgents[key] === true;
+                return (
+                  <article key={item.address} className="plane space-y-3 p-2">
+                    <div className="flex items-start justify-between gap-3 px-3 pt-3">
+                      <div>
+                        <h3 className="font-display text-base font-medium">{item.label}</h3>
+                        <p className="font-mono text-xs text-muted">{shortAddr(item.address)}</p>
+                      </div>
+                      <span className={`font-mono text-xs ${item.active && !item.paused ? "text-treasury" : "text-stamp"}`}>
+                        {!item.active ? "revoked" : item.paused ? "paused" : "active"}
+                      </span>
+                    </div>
+                    <div className="px-3">
+                      {clock != null ? <DailyLimit agent={item} schedules={ledger.schedules} now={clock} /> : null}
+                    </div>
+                    <p className="px-3 text-xs text-muted">
+                      {item.perTxLimit} per payment · allowlist {item.allowAny ? "any payee" : item.allow.map((entry) => labelOf(entry)).join(", ") || "none"}
+                      {item.expiry ? ` · expires ${format(item.expiry, "MMM d")}` : ""}
+                    </p>
+                    {live && known ? (
+                      <p className="mt-2 text-xs text-muted">
+                        {approved ? "Approved on Aevum." : "Not on Aevum until you approve this address."}
+                      </p>
+                    ) : null}
+                    {live && known && !approved ? (
+                      <button
+                        type="button"
+                        className={`${primary} mt-3`}
+                        disabled={busy || !!liveHold}
+                        title={liveHold ?? undefined}
+                        onClick={() =>
+                          addMandate({
+                            label: item.label,
+                            address: item.address,
+                            perTxLimit: item.perTxLimit,
+                            dailyLimit: item.dailyLimit,
+                            allow: item.allow,
+                            expiry: item.expiry,
+                          })
+                        }
+                      >
+                        Approve on Aevum
+                      </button>
+                    ) : null}
+                    {item.label === DEFAULT_AGENT.label && item.active ? (
+                      <div className="row rounded-lg p-3">
+                        <p className="text-sm">DataRelay oracle</p>
+                        <button type="button" className={primary} disabled={busy || !!liveHold} title={liveHold ?? undefined} onClick={onBuy}>
+                          Buy oracle
+                        </button>
+                        {ledger.x402[0].purchases[0] ? (
+                          <p className="mt-2 font-mono text-xs text-treasury">{ledger.x402[0].purchases[0].body}</p>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    <div className="flex flex-wrap gap-2 px-3 pb-2">
+                      <button
+                        type="button"
+                        className={ghost}
+                        disabled={!item.active || busy || !!liveHold}
+                        title={liveHold ?? undefined}
+                        onClick={() => {
+                          if (live) {
+                            void liveSend(item.paused ? "Resume agent" : "Pause agent", (pc, wc) => pauseAgentOnVault(pc, wc, asAddress(item.address), !item.paused));
+                            return;
+                          }
+                          apply(setPaused(ledger, !item.paused, at(), item.address));
+                        }}
+                      >
+                        {item.paused ? "Resume" : "Pause"}
+                      </button>
+                      <button type="button" className={dangerBtn} disabled={!item.active || busy || !!liveHold} title={liveHold ?? undefined} onClick={() => onRevoke(item.address)}>
+                        Revoke
+                      </button>
+                    </div>
+                    {liveHold ? <p className="mt-2 text-xs text-muted">{liveHold}</p> : null}
+                  </article>
+                );
+              })
+            )}
+          </div>
+        ) : null}
+
+        {tab === "activity" ? (
+          <div className="stage space-y-4">
+            <h2 className="font-display text-xl font-medium tracking-display">Activity</h2>
+            {live && chainPays.length > 0 ? (
+              <ul className="plane p-4">
+                {chainPays.map((item) => (
+                  <li key={item.hash} className="flex items-center gap-3 border-b border-line py-3 last:border-b-0">
+                    <Face name="Aevum" />
+                    <div className="min-w-0">
+                    <p className="text-sm text-ink">
+                      Paid {(Number(item.amount) / 10 ** tusd8Decimals).toLocaleString("en-US", { maximumFractionDigits: tusd8Decimals })} tUSD8 on Aevum
+                    </p>
+                    <a className="mt-1 block truncate font-mono text-xs text-seal" href={`${explorerUrl}/tx/${item.hash}`} target="_blank" rel="noreferrer">
+                      {item.hash}
+                    </a>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {receipts.length > 0 ? (
+              <ul className="plane p-4">
+                {receipts.map((item) => (
+                  <li key={item.id} className="flex items-center gap-3 border-b border-line py-3 last:border-b-0">
+                    <Face name={item.title} />
+                    <div className="min-w-0">
+                    <p className={`text-sm ${item.ok ? "text-ink" : "text-stamp"}`}>{item.title}</p>
+                    {item.hashes.length === 0 ? <p className="mt-1 text-sm text-muted">{item.detail}</p> : null}
+                    {item.hashes.map((hash) => (
+                      <a key={hash} className="mt-1 block truncate font-mono text-xs text-seal" href={`${explorerUrl}/tx/${hash}`} target="_blank" rel="noreferrer">
+                        {hash}
+                      </a>
+                    ))}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {ledger.feed.length > 0 ? <Feed feed={ledger.feed} clock={clock} /> : null}
+            {ledger.feed.length === 0 && receipts.length === 0 ? (
+              <Feed
+                feed={[]}
+                clock={clock}
+                onEmpty={() => {
+                  setSendMode("once");
+                  setReview(null);
+                  setTab("send");
+                }}
+              />
+            ) : null}
+          </div>
+        ) : null}
+      </main>
+
+      <nav className="app-dock lg:hidden" aria-label="Sections">
+        <ul className="grid grid-cols-5">
+          {NAV.map((item) => (
+            <li key={item.id}>
+              <button
+                type="button"
+                onClick={() => setTab(item.id)}
+                aria-label={item.label}
+                className={`flex min-h-14 w-full items-center justify-center ${tab === item.id ? "dock-on" : "text-muted"}`}
+              >
+                <item.icon className="size-5" aria-hidden="true" />
+              </button>
             </li>
           ))}
         </ul>
-      </Rule>
-      <Rule title="Vault controls">
-        <div className="flex flex-wrap gap-2">
-          <Btn variant="secondary" disabled={props.live} onClick={props.onAdvance}>
-            Advance 25 hours
-          </Btn>
-          <Btn variant="danger" disabled={props.busy} onClick={props.onToggleVault}>
-            {props.globalPaused ? "Resume vault" : "Pause vault"}
-          </Btn>
-          {props.confirming === "reset" ? (
-            <>
-              <Btn
-                variant="danger"
-                onClick={() => {
-                  props.onConfirm(null);
-                  props.onReset();
-                }}
+      </nav>
+
+      <div
+        className={`veil fixed inset-0 z-30 flex justify-end bg-ink/40 ${settingsOpen ? "veil-open" : ""}`}
+          role="presentation"
+          inert={settingsOpen ? undefined : true}
+          onClick={() => setSettingsOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-label="Settings"
+            aria-hidden={settingsOpen ? undefined : true}
+            className={`drawer h-full w-full max-w-md overflow-y-auto border-l border-line bg-paper p-5 ${settingsOpen ? "drawer-open" : ""}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="font-display text-lg font-medium tracking-display">Settings</h2>
+              <button type="button" className={iconBtn} aria-label="Close settings" onClick={() => setSettingsOpen(false)}>
+                <X className="size-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="mt-6 flex gap-2" role="group" aria-label="Appearance">
+              <button
+                type="button"
+                aria-label="White"
+                aria-pressed={theme === "light"}
+                onClick={() => setTheme("light")}
+                className={`${iconBtn} ${theme === "light" ? "bg-ink text-paper" : ""}`}
               >
-                Confirm reset
-              </Btn>
-              <Btn variant="secondary" onClick={() => props.onConfirm(null)}>
-                Cancel
-              </Btn>
-            </>
-          ) : (
-            <Btn variant="secondary" onClick={() => props.onConfirm("reset")}>
-              Reset sandbox
-            </Btn>
-          )}
+                <Sun className="size-4" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label="Dark"
+                aria-pressed={theme === "dark"}
+                onClick={() => setTheme("dark")}
+                className={`${iconBtn} ${theme === "dark" ? "bg-ink text-paper" : ""}`}
+              >
+                <Moon className="size-4" aria-hidden="true" />
+              </button>
+            </div>
+            <label className="mt-6 block text-sm">
+              Name
+              <input
+                className={`${field} mt-2`}
+                value={name}
+                maxLength={24}
+                onChange={(event) => setName(event.target.value.slice(0, 24))}
+                onBlur={() => {
+                  const trimmed = name.trim().slice(0, 24);
+                  if (!trimmed) {
+                    setName(localStorage.getItem(NAME_KEY) ?? "");
+                    return;
+                  }
+                  localStorage.setItem(NAME_KEY, trimmed);
+                  setName(trimmed);
+                }}
+              />
+            </label>
+            <div className="mt-6 flex flex-col gap-2">
+              <label className="sr-only" htmlFor="fund">
+                Amount
+              </label>
+              <input id="fund" inputMode="numeric" className={field} value={fundAmt} onChange={(e) => setFundAmt(digits(e.target.value))} />
+              <button type="button" className={primary} disabled={!ready || busy || !!liveHold} onClick={() => onDeposit()}>
+                Add money
+              </button>
+              <button type="button" className={ghost} disabled={!ready || busy || !!liveHold} onClick={onWithdraw}>
+                Withdraw
+              </button>
+            </div>
+            <button
+              type="button"
+              className={`${dangerBtn} mt-6`}
+              disabled={busy || !!liveHold}
+              title={liveHold ?? undefined}
+              onClick={() => {
+                if (!live) {
+                  apply(setGlobalPaused(ledger, !ledger.globalPaused, at()));
+                  return;
+                }
+                void liveSend(ledger.globalPaused ? "Resume vault" : "Pause vault", (pc, wc) => pauseVaultOnVault(pc, wc, !ledger.globalPaused));
+              }}
+            >
+              {ledger.globalPaused ? "Resume vault" : "Pause vault"}
+            </button>
+            {liveHold ? <p className="mt-2 text-xs text-muted">{liveHold}</p> : null}
+          </div>
         </div>
-        {props.live ? <p className="mt-2 text-xs text-slip-muted">The simulation clock only moves in simulation.</p> : null}
-      </Rule>
-    </Sheet>
+      </div>
+      {slip ? (
+        <ReceiptScreen
+          title={slip.title}
+          amount={slip.amount}
+          who={slip.who}
+          hash={slip.hash}
+          onDone={() => setSlip(null)}
+        />
+      ) : preparing ? (
+        <MoveScreen label="Preparing" note="Nothing moves yet" />
+      ) : moving ? (
+        <MoveScreen label={moving} />
+      ) : null}
+      {walletsOpen ? (
+        <div className="veil veil-open fixed inset-0 z-40 flex items-end justify-center bg-ink/40 sm:items-center" onClick={() => setWalletsOpen(false)}>
+          <div
+            role="dialog"
+            aria-label="Connect wallet"
+            className="w-full max-w-md rounded-t-3xl bg-paper p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-float sm:rounded-3xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between">
+              <Mark />
+              <button type="button" className={iconBtn} aria-label="Close" onClick={() => setWalletsOpen(false)}>
+                <X className="size-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="grid grid-cols-4 gap-2">
+              {WALLETS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="press flex min-h-24 flex-col items-center justify-center gap-2 rounded-2xl bg-surface px-1"
+                  onClick={() => chooseWallet(item.id)}
+                >
+                  <WalletGlyph id={item.id} />
+                  <span className="text-xs text-ink">{item.name}</span>
+                </button>
+              ))}
+              {connectors
+                .filter((connector) => connector.id !== "injected" && !WALLETS.some((item) => item.match.test(connector.name) || item.match.test(connector.id)))
+                .map((connector) => (
+                  <button
+                    key={connector.uid}
+                    type="button"
+                    className="press flex min-h-24 flex-col items-center justify-center gap-2 rounded-2xl bg-surface px-1"
+                    onClick={() => {
+                      setWalletsOpen(false);
+                      void connect({ connector, chainId });
+                    }}
+                  >
+                    {connector.icon ? <img src={connector.icon} alt="" className="size-10" /> : <Wallet className="size-5" aria-hidden="true" />}
+                    <span className="text-xs text-ink">{connector.name}</span>
+                  </button>
+                ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
-function InvoiceSheet({
-  ledger,
-  busy,
-  lastProof,
-  onFund,
-  onDelivered,
-  onConfirm,
-  onDispute,
-  onPay,
-  onRefund,
-  onBuy,
-  onReplay,
+function Mark({ tone = "seal", size = "md" }: { tone?: "seal" | "paper"; size?: "sm" | "md" | "lg" }) {
+  const box = size === "sm" ? "size-5" : size === "lg" ? "size-20 rounded-2xl" : "size-8";
+  const glyph = size === "sm" ? "size-3" : size === "lg" ? "size-12" : "size-5";
+  return (
+    <span
+      className={`grid shrink-0 place-items-center rounded-md ${box} ${tone === "paper" ? "bg-paper text-ink" : "bg-seal text-on-seal"}`}
+      aria-hidden="true"
+    >
+      <svg viewBox="40 36 176 176" className={glyph} fill="currentColor">
+        <path d="M40 36 H152 V84 H88 V116 H216 V164 H88 V212 H40 Z" />
+      </svg>
+    </span>
+  );
+}
+
+function Face({ name, size = "md" }: { name: string; size?: "sm" | "md" }) {
+  const letters =
+    name
+      .replace(/[^A-Za-z0-9 ]/g, " ")
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((word) => word[0] ?? "")
+      .join("")
+      .toUpperCase() || "•";
+  return (
+    <span
+      className={`grid shrink-0 place-items-center rounded-full bg-seal font-display font-medium text-on-seal ${size === "sm" ? "size-8 text-xs" : "size-11 text-sm"}`}
+      aria-hidden="true"
+    >
+      {letters}
+    </span>
+  );
+}
+
+function ReceiptScreen({
+  title,
+  amount,
+  who,
+  hash,
+  onDone,
 }: {
-  ledger: Ledger;
-  busy: boolean;
-  lastProof: string | null;
-  onFund: (id: string) => void;
-  onDelivered: (id: string) => void;
-  onConfirm: (id: string) => void;
-  onDispute: (id: string) => void;
-  onPay: (id: string) => void;
-  onRefund: (id: string) => void;
-  onBuy: () => void;
-  onReplay: () => void;
+  title: string;
+  amount?: number;
+  who?: string;
+  hash?: string;
+  onDone: () => void;
 }) {
   return (
-    <Sheet>
-      <h1 className="text-2xl font-semibold tracking-tight text-ink">Invoices</h1>
-      <p className="mt-1 text-sm text-slip-muted">Escrow holds the funds until the owner confirms, or an arbiter resolves a dispute.</p>
-      {ledger.invoices.length === 0 ? (
-        <Empty title="No invoices.">Open invoices show up here with the amount, the payee, and the next action.</Empty>
-      ) : (
-        <ul className="mt-4">
-          {ledger.invoices.map((inv) => (
-            <li key={inv.id} className="border-t border-line-slip py-4">
-              <div className="flex items-baseline justify-between gap-3">
-                <p className="font-mono text-sm text-ink" translate="no">
-                  {inv.id}
-                </p>
-                <p className={`text-sm font-medium ${inv.status === "released" ? "text-good-ink" : inv.status === "disputed" || inv.status === "refunded" ? "text-bad-ink" : "text-slip-muted"}`}>
-                  {inv.status}
-                </p>
-              </div>
-              <p className="mt-1 text-sm text-ink">{inv.metadata}</p>
-              <p className="num text-sm text-slip-muted">
-                {money(inv.amount)} tUSD8 to {labelOf(inv.payee)}, due {formatDay(inv.due)}
-              </p>
-              <div className="mt-3 flex flex-wrap gap-2">
-                {inv.status === "open" ? (
-                  <Btn disabled={busy} onClick={() => onFund(inv.id)}>
-                    Fund escrow
-                  </Btn>
-                ) : null}
-                {inv.status === "funded" ? (
-                  <Btn disabled={busy} onClick={() => onDelivered(inv.id)}>
-                    Mark delivered
-                  </Btn>
-                ) : null}
-                {inv.status === "delivered" ? (
-                  <Btn disabled={busy} onClick={() => onConfirm(inv.id)}>
-                    Confirm release
-                  </Btn>
-                ) : null}
-                {inv.status === "funded" || inv.status === "delivered" ? (
-                  <Btn variant="secondary" disabled={busy} onClick={() => onDispute(inv.id)}>
-                    Dispute
-                  </Btn>
-                ) : null}
-                {inv.status === "disputed" ? (
-                  <>
-                    <Btn disabled={busy} onClick={() => onPay(inv.id)}>
-                      Arbiter pays
-                    </Btn>
-                    <Btn variant="secondary" disabled={busy} onClick={() => onRefund(inv.id)}>
-                      Arbiter refunds
-                    </Btn>
-                  </>
-                ) : null}
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-      <Rule title="Pay per call">
-        <p className="text-sm text-ink">DataRelay oracle</p>
-        <p className="mt-1 text-sm text-slip-muted">The resource answers 402 with a price. The agent pays from the vault, retries with the transaction proof, and the server refuses a reused proof.</p>
-        <pre className="mt-3 overflow-x-auto border border-line-slip bg-field p-3 font-mono text-xs leading-relaxed text-slip-muted">
-{`GET /v1/oracle
-← 402  price 25 tUSD8  base ${wholeToBase(25).toString()}  payTo ${shortAddr(DIRECTORY[1].address)}
-← token tUSD8  chain ${chainId}  decimals ${tusd8Decimals}`}
-        </pre>
-        <div className="mt-3 flex flex-wrap gap-2">
-          <Btn disabled={busy} onClick={onBuy}>
-            Buy the oracle
-          </Btn>
-          <Btn variant="secondary" disabled={!lastProof || busy} onClick={onReplay}>
-            Replay proof
-          </Btn>
-        </div>
-        {ledger.x402[0].purchases[0] ? (
-          <p className="mt-3 border border-line-slip px-3 py-2 font-mono text-xs text-good-ink">{ledger.x402[0].purchases[0].body}</p>
-        ) : (
-          <p className="mt-3 text-sm text-slip-muted">No purchase yet. Buy the oracle and the snapshot lands here.</p>
-        )}
-      </Rule>
-    </Sheet>
+    <div className="send-screen" role="status" aria-live="polite" aria-label={title}>
+      <span className="rise-bubble rise-a" />
+      <span className="rise-bubble rise-b" />
+      <span className="rise-bubble rise-c" />
+      <span className="rise-bubble rise-d" />
+      <span className="rise-bubble rise-e" />
+      <div className="send-mark">
+        <span className="rise-shell send-shell" />
+        {who ? <Face name={who} /> : <Mark size="lg" />}
+        <p className="mt-6 font-display text-4xl font-medium tracking-display">{amount != null ? formatTusd(amount) : title}</p>
+        {who ? <p className="mt-1 text-sm text-ink">To {who}</p> : null}
+        {hash ? (
+          <a className="mt-3 text-sm text-seal" href={`${explorerUrl}/tx/${hash}`} target="_blank" rel="noreferrer">
+            View on Aevum
+          </a>
+        ) : null}
+        <button type="button" className={`${primary} mt-6`} onClick={onDone}>
+          Done
+        </button>
+      </div>
+    </div>
   );
 }
 
-function AgentsSheet(props: {
-  agent: Agent | undefined;
-  schedules: Ledger["schedules"];
-  perTx: string;
-  setPerTx: (value: string) => void;
-  daily: string;
-  setDaily: (value: string) => void;
-  expiryDays: string;
-  setExpiryDays: (value: string) => void;
-  allow: string[];
-  setAllow: (value: string[]) => void;
-  live: boolean;
+function MoveScreen({ label, note = "On Aevum" }: { label: string; note?: string }) {
+  return (
+    <div className="send-screen" role="status" aria-live="polite" aria-label={label}>
+      <span className="rise-bubble rise-a" />
+      <span className="rise-bubble rise-b" />
+      <span className="rise-bubble rise-c" />
+      <span className="rise-bubble rise-d" />
+      <span className="rise-bubble rise-e" />
+      <div className="send-mark">
+        <Mark size="lg" />
+        <p className="mt-6 font-display text-2xl font-medium tracking-display">{label}</p>
+        <p className="mt-1 text-sm text-muted">{note}</p>
+      </div>
+    </div>
+  );
+}
+
+function BubbleIntro() {
+  return (
+    <div className="intro intro-rise" role="status" aria-label="Float">
+      <span className="rise-bubble rise-a" />
+      <span className="rise-bubble rise-b" />
+      <span className="rise-bubble rise-c" />
+      <span className="rise-bubble rise-d" />
+      <span className="rise-bubble rise-e" />
+      <div className="rise-lead">
+        <span className="rise-shell" />
+        <Mark size="lg" />
+      </div>
+    </div>
+  );
+}
+
+function Figures({ value }: { value: string }) {
+  const chars = value.split("");
+  const total = chars.length;
+  return (
+    <p className="figures font-display" aria-label={value}>
+      {chars.map((ch, index) => (
+        <span key={`${total - index}-${ch}`} aria-hidden="true">
+          {ch}
+        </span>
+      ))}
+    </p>
+  );
+}
+
+function Quick({
+  icon: Icon,
+  label,
+  hint,
+  onClick,
+  primary,
+}: {
+  icon: typeof ArrowUpRight;
+  label: string;
+  hint: string;
+  onClick: () => void;
+  primary?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`lift flex min-h-14 items-center gap-3 px-3 py-3 text-left ${primary ? "rounded-2xl bg-seal text-on-seal shadow-float" : "plane"}`}
+    >
+      <span className={`grid size-10 shrink-0 place-items-center rounded-lg ${primary ? "bg-on-seal/15 text-on-seal" : "bg-surface-2 text-ink"}`}>
+        <Icon className="size-4" aria-hidden="true" />
+      </span>
+      <span>
+        <span className={`block font-display text-base font-medium tracking-display ${primary ? "text-on-seal" : "text-ink"}`}>{label}</span>
+        <span className={`block text-xs ${primary ? "text-on-seal/75" : "text-muted"}`}>{hint}</span>
+      </span>
+    </button>
+  );
+}
+
+function Cheque({ balance, free, reserved, account }: { balance: number; free: number; reserved: number; account: string }) {
+  return (
+    <article className="cheque px-5 pt-5 pb-5">
+      <div className="relative">
+        <div className="flex items-center justify-between gap-3">
+          <span className="flex items-center gap-2 text-sm font-medium">
+            <ChainIcon />
+            Aevum
+          </span>
+          <TokenIcon />
+        </div>
+        <p className="kicker mt-6">Balance</p>
+        <Figures value={formatTusd(balance)} />
+        <div className="split mt-5 grid grid-cols-2 gap-3 pt-3">
+          <div>
+            <p className="kicker">Free</p>
+            <p className="amount mt-1 font-mono text-sm">{formatTusd(free)}</p>
+          </div>
+          <div>
+            <p className="kicker">Reserved</p>
+            <p className="amount mt-1 font-mono text-sm">{formatTusd(reserved)}</p>
+          </div>
+        </div>
+        {account ? <p className="mt-3 font-mono text-xs tracking-wide opacity-70">{shortAddr(account)}</p> : null}
+      </div>
+    </article>
+  );
+}
+
+function ChainIcon() {
+  return (
+    <svg viewBox="0 0 32 32" className="size-6" role="img" aria-label="QDay">
+      <circle cx="16" cy="16" r="16" fill="#111111" />
+      <circle cx="15" cy="15" r="5.4" fill="none" stroke="#ffffff" strokeWidth="2.2" />
+      <path d="M18.4 18.4 22.2 22.2" fill="none" stroke="#ffffff" strokeWidth="2.2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function TokenIcon() {
+  return (
+    <svg viewBox="0 0 32 32" className="size-6" role="img" aria-label="tUSD8">
+      <circle cx="16" cy="16" r="16" fill="#2f5bff" />
+      <path
+        d="M16 7.2v2.1M16 22.7v2.1M12.2 12.4c.4-1.5 1.8-2.3 3.8-2.3 2.2 0 3.6 1 3.6 2.6 0 1.5-1 2.2-3.4 2.7l-1.2.3c-2.8.6-4.4 1.6-4.4 3.8 0 2 1.8 3.3 4.4 3.3 2.3 0 4-1 4.5-2.7"
+        fill="none"
+        stroke="#ffffff"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function DailyLimit({ agent, schedules, now }: { agent: Agent; schedules: Ledger["schedules"]; now: number }) {
+  const usage = dailyUsage(agent, schedules, now);
+  const scale = Math.max(usage.limit, usage.spent + usage.reserved, 1);
+  const spentPct = (usage.spent / scale) * 100;
+  const reservedPct = (usage.reserved / scale) * 100;
+  const capPct = usage.limit === 0 ? 0 : Math.min(100, (agent.perTxLimit / usage.limit) * 100);
+  const copy =
+    usage.pressure === "full"
+      ? "The daily limit is used up."
+      : usage.pressure === "close"
+        ? "Close to the daily limit."
+        : "Inside the daily limit.";
+  const tone = usage.pressure === "full" ? "text-stamp" : usage.pressure === "close" ? "text-seal" : "text-muted";
+  return (
+    <div>
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="font-mono text-xs text-muted">{formatTusd(usage.remaining)} left today</span>
+        <span className="font-mono text-xs text-muted">of {formatTusd(usage.limit)}</span>
+      </div>
+      <div
+        className="relative mt-2 h-2 overflow-hidden rounded-full bg-surface-2"
+        role="meter"
+        aria-valuemin={0}
+        aria-valuemax={usage.limit}
+        aria-valuenow={Math.min(usage.spent + usage.reserved, usage.limit)}
+        aria-label={`Daily limit, ${formatTusd(usage.spent)} spent, ${formatTusd(usage.reserved)} reserved, ${formatTusd(usage.remaining)} remaining`}
+      >
+        <div className="absolute inset-y-0 left-0 bg-ink" style={{ width: `${spentPct}%` }} />
+        <div className="absolute inset-y-0 bg-seal" style={{ left: `${spentPct}%`, width: `${reservedPct}%` }} />
+        <span className="absolute -top-1 h-4 w-px bg-seal" style={{ left: `${capPct}%` }} aria-hidden="true" />
+      </div>
+      <dl className="mt-2 grid grid-cols-3 gap-2 text-xs">
+        <div>
+          <dt className="text-muted">Spent</dt>
+          <dd className="font-mono text-ink">{formatTusd(usage.spent)}</dd>
+        </div>
+        <div>
+          <dt className="text-muted">Reserved</dt>
+          <dd className="font-mono text-ink">{formatTusd(usage.reserved)}</dd>
+        </div>
+        <div>
+          <dt className="text-muted">Remaining</dt>
+          <dd className={`font-mono ${tone}`}>{formatTusd(usage.remaining)}</dd>
+        </div>
+      </dl>
+      <p className={`mt-1 text-xs ${tone}`}>{copy}</p>
+    </div>
+  );
+}
+
+function BlockedStamp() {
+  return (
+    <span className="inline-block -rotate-6 border-2 border-stamp px-2 py-0.5 font-display text-xs font-medium uppercase tracking-widest text-stamp">
+      Blocked
+    </span>
+  );
+}
+
+function Tour({
+  human,
+  agent,
+  ready,
+  busy,
+}: {
+  human: { id: string; label: string; detail: string; done: boolean; run: () => void }[];
+  agent: { id: string; label: string; detail: string; blocked: boolean; done: boolean; run: () => void }[];
   ready: boolean;
   busy: boolean;
-  clock: number | null;
-  globalPaused: boolean;
-  confirming: Confirm;
-  onConfirm: (value: Confirm) => void;
-  onRegister: () => void;
-  onPause: () => void;
-  onRevoke: () => void;
-  onTryCap: () => void;
 }) {
+  const nextHuman = human.find((step) => !step.done);
+  const nextAgent = agent.find((step) => !step.done);
   return (
-    <Sheet>
-      <h1 className="text-2xl font-semibold tracking-tight text-ink">Agents</h1>
-      <p className="mt-1 text-sm text-slip-muted">
-        <span translate="no">{DEFAULT_AGENT.label}</span> spends only inside the cap, the daily limit, and the allowlist.
-      </p>
-      <p className="mt-1 font-mono text-xs text-slip-muted" translate="no">
-        {shortAddr(DEFAULT_AGENT.address)}
-      </p>
-      <div className="mt-4 grid gap-3 sm:grid-cols-3">
-        <Field id="per-tx" label="Per transaction">
-          <input id="per-tx" name="per-tx" inputMode="numeric" autoComplete="off" className={fieldClass} value={props.perTx} onChange={(e) => props.setPerTx(e.target.value.replace(/[^\d]/g, ""))} />
-        </Field>
-        <Field id="daily" label="Daily limit">
-          <input id="daily" name="daily" inputMode="numeric" autoComplete="off" className={fieldClass} value={props.daily} onChange={(e) => props.setDaily(e.target.value.replace(/[^\d]/g, ""))} />
-        </Field>
-        <Field id="expiry" label="Expiry">
-          <select id="expiry" name="expiry" className={fieldClass} value={props.expiryDays} onChange={(e) => props.setExpiryDays(e.target.value)}>
-            <option value="0">No expiry</option>
-            <option value="7">7 days</option>
-            <option value="30">30 days</option>
-          </select>
-        </Field>
+    <section className="plane p-4">
+      <h2 className="font-display text-base font-medium tracking-display">Tour Float</h2>
+      <p className="mt-1 text-sm text-muted">Two parts. You do not need an agent for the first.</p>
+      <h3 className="kicker mt-4">A · You</h3>
+      <ol className="mt-2 space-y-2">
+        {human.map((step, index) => (
+          <li key={step.id} className="row flex items-center justify-between gap-3 px-3 py-2">
+            <div className="min-w-0">
+              <p className={`text-sm ${step.done ? "text-muted" : "text-ink"}`}>
+                <span className="mr-2 font-mono text-xs text-muted">{step.done ? "ok" : String(index + 1).padStart(2, "0")}</span>
+                {step.label}
+              </p>
+              <p className="truncate pl-7 text-xs text-muted">{step.detail}</p>
+            </div>
+            {step.id === nextHuman?.id ? (
+              <button type="button" className={primary} disabled={!ready || busy} onClick={step.run}>
+                Run
+              </button>
+            ) : null}
+          </li>
+        ))}
+      </ol>
+      <h3 className="kicker mt-4">B · An agent</h3>
+      <ol className="mt-2 space-y-2">
+        {agent.map((step, index) => (
+          <li key={step.id} className="row flex items-center justify-between gap-3 px-3 py-2">
+            <div className="min-w-0">
+              <p className={`text-sm ${step.done ? "text-muted" : "text-ink"}`}>
+                <span className="mr-2 font-mono text-xs text-muted">{step.done ? "ok" : String(index + 1).padStart(2, "0")}</span>
+                {step.label}
+              </p>
+              <p className="truncate pl-7 text-xs text-muted">{step.detail}</p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {step.blocked && step.done ? <BlockedStamp /> : null}
+              {step.id === nextAgent?.id ? (
+                <button type="button" className={primary} disabled={!ready || busy} onClick={step.run}>
+                  Run
+                </button>
+              ) : null}
+            </div>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+function SendPanel({
+  mode,
+  setMode,
+  contact,
+  setContact,
+  customPayee,
+  setCustomPayee,
+  sendAmt,
+  setSendAmt,
+  memo,
+  setMemo,
+  review,
+  busy,
+  hold,
+  schedules,
+  onReview,
+  onBack,
+  onConfirm,
+  onExecute,
+  onCancel,
+}: {
+  mode: "once" | "repeat";
+  setMode: (mode: "once" | "repeat") => void;
+  contact: string;
+  setContact: (value: string) => void;
+  customPayee: string;
+  setCustomPayee: (value: string) => void;
+  sendAmt: string;
+  setSendAmt: (value: string) => void;
+  memo: string;
+  setMemo: (value: string) => void;
+  review: { payee: string; amount: number; memo: string; repeat: boolean } | null;
+  busy: boolean;
+  hold: string | null;
+  schedules: Ledger["schedules"];
+  onReview: () => void;
+  onBack: () => void;
+  onConfirm: (everyMs: number) => void;
+  onExecute: (id: number) => void;
+  onCancel: (id: number) => void;
+}) {
+  const [every, setEvery] = useState(String(7 * DAY_MS));
+  if (review) {
+    return (
+      <section className="plane p-5">
+        <p className="kicker">Review</p>
+        <h2 className="mt-2 font-display text-xl font-medium tracking-display">Send money</h2>
+        <dl className="mt-5 space-y-4 text-sm">
+          <div className="flex items-baseline justify-between gap-3">
+            <dt className="kicker">To</dt>
+            <dd className="flex items-center gap-2 text-ink">
+              <Face name={labelOf(review.payee)} size="sm" />
+              {labelOf(review.payee)}
+            </dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-3">
+            <dt className="kicker">Amount</dt>
+            <dd className="flex items-center gap-2 font-display text-3xl font-medium tracking-display">
+              <TokenIcon />
+              {formatTusd(review.amount)}
+            </dd>
+          </div>
+          {review.memo ? (
+            <div className="flex items-baseline justify-between gap-3">
+              <dt className="kicker">For</dt>
+              <dd className="text-ink">{review.memo}</dd>
+            </div>
+          ) : null}
+          {review.repeat ? (
+            <>
+              <div className="flex items-baseline justify-between gap-3">
+                <dt className="kicker">Every</dt>
+                <dd className="text-ink">{Number(every) >= 7 * DAY_MS ? "Week" : Number(every) >= DAY_MS ? "Day" : "Hour"}</dd>
+              </div>
+              <div className="flex items-baseline justify-between gap-3">
+                <dt className="kicker">Payments</dt>
+                <dd className="text-ink">{Number(every) >= 7 * DAY_MS ? 12 : 6}</dd>
+              </div>
+              <div className="flex items-baseline justify-between gap-3">
+                <dt className="kicker">Reserved</dt>
+                <dd className="text-ink">{formatTusd(review.amount * (Number(every) >= 7 * DAY_MS ? 12 : 6))}</dd>
+              </div>
+            </>
+          ) : null}
+        </dl>
+        <div className="mt-4 flex flex-wrap gap-2">
+          <button type="button" className={`${primary} w-full`} disabled={busy || !!hold} title={hold ?? undefined} onClick={() => onConfirm(Number(every))}>
+            Confirm
+          </button>
+          <button type="button" className={ghost} onClick={onBack}>
+            Back
+          </button>
+        </div>
+        {hold ? <p className="mt-2 text-xs text-muted">{hold}</p> : null}
+      </section>
+    );
+  }
+  return (
+    <div className="space-y-4">
+      <div>
+        <h2 className="font-display text-xl font-medium tracking-display">Send money</h2>
       </div>
-      {props.live ? <p className="mt-2 text-xs text-slip-muted">Live approval does not set an expiry. The contract call sends 0.</p> : null}
-      <p className="mt-4 text-sm text-slip-muted">Allowlist</p>
-      <div className="mt-2 flex flex-wrap gap-2">
-        {DIRECTORY.map((entry) => {
-          const on = props.allow.includes(entry.address);
+      <div className="flex rounded-lg bg-paper p-1 shadow-plane" role="group" aria-label="Send kind">
+        <button type="button" aria-pressed={mode === "once"} className={`press min-h-11 flex-1 rounded-md text-sm ${mode === "once" ? "bg-seal text-on-seal" : "text-muted"}`} onClick={() => setMode("once")}>
+          Once
+        </button>
+        <button type="button" aria-pressed={mode === "repeat"} className={`press min-h-11 flex-1 rounded-md text-sm ${mode === "repeat" ? "bg-seal text-on-seal" : "text-muted"}`} onClick={() => setMode("repeat")}>
+          Schedule
+        </button>
+      </div>
+      <div className="flex gap-4" role="listbox" aria-label="Saved contact">
+        {DIRECTORY.map((item) => {
+          const on = contact === item.address && !customPayee.trim();
           return (
             <button
-              key={entry.address}
+              key={item.address}
               type="button"
-              aria-pressed={on}
-              onClick={() => props.setAllow(on ? props.allow.filter((item) => item !== entry.address) : [...props.allow, entry.address])}
-              className={`pressable min-h-11 rounded-md border px-3 text-sm ${on ? "border-signal bg-signal text-signal-ink" : "border-line-slip text-ink"}`}
+              role="option"
+              aria-selected={on}
+              className="press flex flex-col items-center gap-1"
+              onClick={() => {
+                setContact(item.address);
+                setCustomPayee("");
+              }}
             >
-              {entry.label}
+              <Face name={item.label} />
+              <span className={`text-xs ${on ? "text-ink" : "text-muted"}`}>{item.label}</span>
             </button>
           );
         })}
       </div>
-      <Btn className="mt-4" disabled={!props.ready || props.busy} onClick={props.onRegister}>
-        {props.agent?.active ? "Update policy" : "Approve agent"}
-      </Btn>
-      <Rule title="Current mandate">
-        <Mandate
-          agent={props.agent}
-          clock={props.clock}
-          globalPaused={props.globalPaused}
-          busy={props.busy}
-          confirming={props.confirming}
-          onConfirm={props.onConfirm}
-          onPauseAgent={props.onPause}
-          onRevoke={props.onRevoke}
-          onTryCap={props.onTryCap}
-          schedules={props.schedules}
-        />
-      </Rule>
-    </Sheet>
+      <label className="block text-xs text-muted">
+        Or an address
+        <input className={`${field} mt-1`} value={customPayee} onChange={(e) => setCustomPayee(e.target.value)} placeholder="0x… or a contact name" />
+      </label>
+      <label className="block text-xs text-muted">
+        Amount
+        <input className={`${field} mt-1`} inputMode="numeric" value={sendAmt} onChange={(e) => setSendAmt(digits(e.target.value))} />
+      </label>
+      <label className="block text-xs text-muted">
+        Memo
+        <input className={`${field} mt-1`} value={memo} onChange={(e) => setMemo(e.target.value)} />
+      </label>
+      {mode === "repeat" ? (
+        <label className="block text-xs text-muted">
+          Every
+          <select className={`${field} mt-1`} value={every} onChange={(e) => setEvery(e.target.value)}>
+            <option value={String(HOUR_MS)}>Hour</option>
+            <option value={String(DAY_MS)}>Day</option>
+            <option value={String(7 * DAY_MS)}>Week</option>
+          </select>
+        </label>
+      ) : null}
+      <button type="button" className={`${primary} w-full`} disabled={busy || !!hold} title={hold ?? undefined} onClick={onReview}>
+        Review
+      </button>
+      {hold ? <p className="text-xs text-muted">{hold}</p> : null}
+      {mode === "repeat" && schedules.length > 0 ? (
+        <ul className="space-y-2">
+          {schedules.map((item) => (
+            <li key={item.id} className="row flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+              <div className="flex min-w-0 items-center gap-3">
+                <Face name={labelOf(item.payee)} size="sm" />
+                <div>
+                <p className="text-sm">
+                  #{item.id} · {formatTusd(item.amount)} → {labelOf(item.payee)}
+                </p>
+                <p className="font-mono text-xs text-muted">
+                  {item.agent ? (item.agent.toLowerCase() === DEFAULT_AGENT.address.toLowerCase() ? DEFAULT_AGENT.label : shortAddr(item.agent)) : "You"} · {item.runs}/{item.maxRuns} · {item.active ? "active" : "closed"}
+                </p>
+                </div>
+              </div>
+              {item.active ? (
+                <div className="flex gap-2">
+                  <button type="button" className={ghost} disabled={busy || !!hold} title={hold ?? undefined} onClick={() => onExecute(item.id)}>
+                    Send due
+                  </button>
+                  <button type="button" className={dangerBtn} onClick={() => onCancel(item.id)}>
+                    Cancel
+                  </button>
+                </div>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
   );
 }
 
-function ActivitySheet({ feed, receipts, clock }: { feed: FeedItem[]; receipts: Receipt[]; clock: number | null }) {
-  return (
-    <Sheet>
-      <h1 className="text-2xl font-semibold tracking-tight text-ink">Activity</h1>
-      {receipts.length > 0 ? (
-        <Rule title="Chain receipts">
-          <ul>
-            {receipts.map((item) => (
-              <li key={item.id} className="border-b border-line-slip py-3 last:border-b-0">
-                <p className={`text-sm ${item.ok ? "text-ink" : "text-bad-ink"}`}>{item.title}</p>
-                {item.hashes.length === 0 ? <p className="mt-1 text-sm text-slip-muted">{item.detail}</p> : null}
-                {item.hashes.map((hash) => (
-                  <a key={hash} className="mt-1 block truncate font-mono text-xs text-ink underline decoration-line-slip" href={`${explorerUrl}/tx/${hash}`} target="_blank" rel="noreferrer" translate="no">
-                    {hash}
-                  </a>
-                ))}
-              </li>
-            ))}
-          </ul>
-        </Rule>
-      ) : null}
-      <div className={receipts.length > 0 ? "mt-6 border-t border-line-slip pt-5" : "mt-4"}>
-        {receipts.length > 0 ? <h2 className="text-base font-semibold text-ink">Feed</h2> : null}
-        {feed.length === 0 ? (
-          <Empty title="No payments yet.">Fund the vault, approve an agent, then let it try. Refusals land here too, with the reason.</Empty>
-        ) : (
-          <ul>
-            {feed.map((item) => (
-              <li key={item.id} className="feed-item border-b border-line-slip py-3 last:border-b-0">
-                <div className="flex items-baseline justify-between gap-3">
-                  <p className={`text-sm ${item.ok ? "text-ink" : "text-bad-ink"}`}>{item.title}</p>
-                  <time className="num shrink-0 text-xs text-slip-muted">{clock == null ? "" : rel(item.ts, clock)}</time>
-                </div>
-                <p className="mt-1 text-sm text-slip-muted">{item.detail}</p>
-              </li>
-            ))}
-          </ul>
-        )}
+function Feed({ feed, clock, onEmpty }: { feed: FeedItem[]; clock: number | null; onEmpty?: () => void }) {
+  if (feed.length === 0) {
+    return (
+      <div className="py-6">
+        <p className="text-sm text-muted">No activity yet</p>
+        {onEmpty ? (
+          <button type="button" className={`${primary} mt-3`} onClick={onEmpty}>
+            Send money
+          </button>
+        ) : null}
       </div>
-    </Sheet>
+    );
+  }
+  return (
+    <ul>
+      {feed.map((item) => (
+        <li key={item.id} className="feed-item flex items-center gap-3 border-b border-line py-3 last:border-b-0">
+          <Face name={whoOf(item.actor)} size="sm" />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-baseline justify-between gap-3">
+              <p className={`text-sm ${item.ok ? "text-ink" : "text-stamp"}`}>{item.title}</p>
+              <time className="shrink-0 font-mono text-xs text-muted">{clock == null ? "" : rel(item.ts, clock)}</time>
+            </div>
+            <p className="mt-1 text-sm text-muted">{item.detail}</p>
+          </div>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -1543,11 +2225,47 @@ function rel(ts: number, clock: number): string {
   return `${Math.round(hours / 24)}d`;
 }
 
-export function FloatApp({ tab, mode }: { tab: ConsoleTab; mode: LedgerMode }) {
+function Welcome({ onContinue }: { onContinue: (name: string) => void }) {
+  const [draft, setDraft] = useState("");
+  const clean = draft.trim().slice(0, 24);
+  return (
+    <div className="welcome bg-paper text-ink">
+      <form
+        className="w-full max-w-md text-center"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (clean) onContinue(clean);
+        }}
+      >
+        <div className="mx-auto w-fit">
+          <Mark />
+        </div>
+        <h1 className="mt-6 font-display text-4xl font-medium tracking-display">Give your agents a float, not your keys.</h1>
+        <p className="mt-3 text-sm text-muted">You talk. You approve. The agent never holds the keys.</p>
+        <label className="mt-8 block text-left text-sm">
+          What should the agent call you?
+          <input
+            className={`${field} mt-2`}
+            value={draft}
+            maxLength={24}
+            autoComplete="nickname"
+            placeholder="Your nickname"
+            onChange={(event) => setDraft(event.target.value)}
+          />
+        </label>
+        <button type="submit" className={`${primary} mt-4 w-full`} disabled={!clean}>
+          Continue
+        </button>
+      </form>
+    </div>
+  );
+}
+
+export function FloatApp({ surface = "app", mode = "simulation" }: { surface?: "app" | "tour"; mode?: LedgerMode }) {
   return (
     <WagmiProvider config={wagmiConfig}>
       <QueryClientProvider client={queryClient}>
-        <Console tab={tab} mode={mode} />
+        <Console surface={surface} mode={mode} />
       </QueryClientProvider>
     </WagmiProvider>
   );
