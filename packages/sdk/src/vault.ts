@@ -4,6 +4,7 @@ import {
   hexToSignature,
   keccak256,
   toHex,
+  encodeDeployData,
   type Abi,
   type Account,
   type Address,
@@ -17,6 +18,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { agentPaidEvent, agentVaultAbi, eip3009Abi, erc20Abi } from "./abi.ts";
+import { authBytecode, vaultBytecode } from "./bytecode.ts";
 import { aevumTestnet, chainId, escrowAddress, tusd8, tusd8Decimals, vaultAddress, vaultDeployBlock } from "./config.ts";
 import { getLogsChunked } from "./logs.ts";
 
@@ -31,6 +33,17 @@ export interface TxFail {
 }
 
 export type TxResult = TxOk | TxFail;
+
+let activeVault: Address | null = null;
+
+/** Use a vault this wallet deployed. Later reads and sends follow it. */
+export function setActiveVault(next: Address | null) {
+  activeVault = next;
+}
+
+function currentVault(): Address | null {
+  return activeVault ?? vaultAddress();
+}
 
 type VaultWriter = {
   writeContract: WalletClient["writeContract"];
@@ -53,7 +66,7 @@ function revertReason(err: unknown): string {
 }
 
 function requireVault(): `0x${string}` | TxFail {
-  const vault = vaultAddress();
+  const vault = currentVault();
   if (!vault) return { ok: false, reason: "Vault address is empty. Deploy Float and set contracts.vault in packages/sdk/src/config.ts." };
   return vault;
 }
@@ -161,7 +174,7 @@ export interface ChainPayment {
 
 /** Whether this address has an active mandate on the live vault. */
 export async function readAgentActive(client: PublicClient, agent: Address): Promise<boolean> {
-  const vault = vaultAddress();
+  const vault = currentVault();
   if (!vault) return false;
   const policy = await client.readContract({
     address: vault,
@@ -175,7 +188,7 @@ export async function readAgentActive(client: PublicClient, agent: Address): Pro
 
 /** Free tUSD8 in the vault, in base units. Reserved schedule funds are excluded. */
 export async function readVaultAvailable(client: PublicClient): Promise<bigint | null> {
-  const vault = vaultAddress();
+  const vault = currentVault();
   if (!vault) return null;
   return client.readContract({ address: vault, abi: agentVaultAbi, functionName: "availableBalance" });
 }
@@ -196,7 +209,7 @@ export async function readWalletTusd(client: PublicClient, account: Address): Pr
 
 /** AgentPaid events from the deploy block, in ranges of at most 1,000 blocks. */
 export async function readVaultPayments(client: PublicClient): Promise<ChainPayment[]> {
-  const vault = vaultAddress();
+  const vault = currentVault();
   if (!vault) return [];
   const logs = await getLogsChunked(client, {
     address: vault,
@@ -410,7 +423,7 @@ export async function executeAgentIntent(
 }
 
 async function vaultHas(signature: string, publicClient: PublicClient): Promise<boolean> {
-  const vault = vaultAddress();
+  const vault = currentVault();
   if (!vault) return false;
   const code = await publicClient.getBytecode({ address: vault });
   const selector = toFunctionSelector(signature).slice(2);
@@ -515,4 +528,63 @@ export async function fundInvoiceOnVault(publicClient: PublicClient, wallet: Wal
     args: [invoiceId],
     chain: aevumTestnet,
   });
+}
+
+const vaultConstructor = [
+  {
+    type: "constructor",
+    inputs: [
+      { name: "paymentToken", type: "address" },
+      { name: "initialOwner", type: "address" },
+      { name: "agentAuth", type: "address" },
+    ],
+    stateMutability: "nonpayable",
+  },
+] as const;
+
+async function deployLegacy(
+  publicClient: PublicClient,
+  wallet: WalletClient,
+  account: Account,
+  data: `0x${string}`,
+): Promise<{ ok: true; hash: Hash; address: Address } | TxFail> {
+  try {
+    const hash = await wallet.sendTransaction({
+      account,
+      chain: aevumTestnet,
+      data,
+      type: "legacy",
+    });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    if (receipt.status !== "success" || !receipt.contractAddress) {
+      return { ok: false, reason: "The contract was not created." };
+    }
+    return { ok: true, hash, address: receipt.contractAddress };
+  } catch (err) {
+    return { ok: false, reason: revertReason(err) };
+  }
+}
+
+/** Deploy an auth contract and a vault owned by the connected account. */
+export async function deployVaultFor(
+  publicClient: PublicClient,
+  wallet: WalletClient,
+): Promise<{ ok: true; hashes: Hash[]; vault: Address } | TxFail> {
+  const account = accountOf(wallet);
+  if (!("address" in account)) return account;
+  const auth = await deployLegacy(publicClient, wallet, account, authBytecode);
+  if (!auth.ok) return auth;
+  const vault = await deployLegacy(
+    publicClient,
+    wallet,
+    account,
+    encodeDeployData({
+      abi: vaultConstructor,
+      bytecode: vaultBytecode,
+      args: [tusd8, account.address, auth.address],
+    }),
+  );
+  if (!vault.ok) return vault;
+  setActiveVault(vault.address);
+  return { ok: true, hashes: [auth.hash, vault.hash], vault: vault.address };
 }
