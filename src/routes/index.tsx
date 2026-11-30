@@ -19,6 +19,6 @@ export const Route = createFileRoute("/")({
 });
 
 function Home() {
-  const { tab, mode } = Route.useSearch();
-  return <FloatApp tab={tab} mode={mode} />;
+  const { mode } = Route.useSearch();
+  return <FloatApp mode={mode} />;
 }
