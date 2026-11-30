@@ -40,7 +40,7 @@ import {
   type Result,
 } from "@/lib/float/ledger";
 import { describeAction, parseUtterance, type AgentAction } from "@/lib/float/parse";
-import { askFloat } from "@/lib/float/model.server";
+import { askFloat, type AskResult } from "@/lib/float/model.server";
 import {
   createScheduleOnVault,
   depositToVault,
@@ -805,7 +805,7 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
       agent: agent?.active ? agent.label : null,
     };
     void askFloat({ data: { text: trimmed, ...room } })
-      .then((result) => {
+      .then((result: AskResult) => {
         if (!result.ok) {
           finish(parseUtterance(trimmed));
           return;

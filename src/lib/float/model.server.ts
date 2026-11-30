@@ -18,7 +18,7 @@ function modelEnv(): { base: string; key: string; model: string } | null {
 }
 
 export const askFloat = createServerFn({ method: "POST" })
-  .inputValidator((input: AskInput) => input)
+  .validator((input: AskInput): AskInput => input)
   .handler(async ({ data }): Promise<AskResult> => {
     const setup = modelEnv();
     const text = data.text.trim().slice(0, 500);
