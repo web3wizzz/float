@@ -823,7 +823,7 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
     };
     const room = {
       name,
-      free: available(ledger),
+      free: walletTusd == null ? available(ledger) : Number(walletTusd) / 10 ** tusd8Decimals,
       perTx: agent?.active ? agent.perTxLimit : null,
       remaining: agent?.active ? Math.max(0, agent.dailyLimit - spentInWindow(agent, at())) : null,
       agent: agent?.active ? agent.label : null,

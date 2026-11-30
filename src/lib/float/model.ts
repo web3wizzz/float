@@ -26,7 +26,7 @@ export function floatSystem(): string {
     'A payment action is {"type":"pay","payee":"DataRelay","amount":5}.',
     'A repeating payment is {"type":"schedule","payee":"DataRelay","amount":5,"everyMs":604800000,"maxRuns":12}.',
     'Other actions: {"type":"balance"}, {"type":"pause"}, {"type":"revoke"}, {"type":"x402","resource":"oracle"}.',
-    "Name a payee as Acme Studio or DataRelay. Northwind is not allowed.",
+    "If they paste a wallet address, set payee to that address exactly. Otherwise name Acme Studio or DataRelay. Northwind is not allowed.",
     "everyMs is 86400000 for a day and 604800000 for a week.",
     "If the amount is above the free balance, the per-payment cap, or the remaining daily room, set action to null and say why in say.",
     "If they ask what Float is, how to connect a wallet, or how a limit works, answer in say and set action to null.",
