@@ -272,7 +272,6 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
   const [walletTusd, setWalletTusd] = useState<bigint | null>(null);
   const [ownVault, setOwnVault] = useState<Address | null>(null);
   const [vaultOwner, setVaultOwner] = useState<string | null>(null);
-  const [paidOnce, setPaidOnce] = useState(false);
 
   useEffect(() => {
     const saved = localStorage.getItem(VAULT_KEY);
@@ -522,7 +521,7 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
     apply(deposit(ledger, value, at()));
   }
 
-  async function payOnChain() {
+  async function payOnChain(payee: string, amount: number, noteText: string) {
     if (!publicClient || !walletClient || !wallet) return;
     setBusy(true);
     const hashes: `0x${string}`[] = [];
@@ -540,26 +539,29 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
         setOwnVault(created.vault);
         setVaultOwner(wallet.toLowerCase());
       }
-      setMoving("Adding 1");
-      const added = await depositToVault(publicClient, walletClient, 1_000_000n);
-      if (!added.ok) {
-        record({ ok: false, title: "Add money", detail: added.reason, hashes });
-        return;
+      const base = wholeToBase(amount);
+      const free = (await readVaultAvailable(publicClient)) ?? 0n;
+      if (free < base) {
+        setMoving("Adding");
+        const added = await depositToVault(publicClient, walletClient, base - free);
+        if (!added.ok) {
+          record({ ok: false, title: "Add money", detail: added.reason, hashes });
+          return;
+        }
+        const deposited = added.hashes.at(-1);
+        if (deposited) await publicClient.waitForTransactionReceipt({ hash: deposited });
+        hashes.push(...added.hashes);
       }
-      const deposited = added.hashes.at(-1);
-      if (deposited) await publicClient.waitForTransactionReceipt({ hash: deposited });
-      hashes.push(...added.hashes);
-      setMoving("Sending 1");
-      const paid = await payAsOwnerOnVault(publicClient, walletClient, asAddress(DIRECTORY[1].address), 1_000_000n, "Float");
+      setMoving("Sending");
+      const paid = await payAsOwnerOnVault(publicClient, walletClient, asAddress(payee), base, noteText || "Float");
       if (!paid.ok) {
         record({ ok: false, title: "Send", detail: paid.reason, hashes });
         return;
       }
       hashes.push(...paid.hashes);
-      setPaidOnce(true);
       const hash = paid.hashes[0];
-      record({ ok: true, title: "Sent 1 tUSD8", detail: "DataRelay", hashes }, true);
-      setSlip({ title: "Sent", amount: 1, who: "DataRelay", hash });
+      record({ ok: true, title: "Sent", detail: labelOf(payee), hashes }, true);
+      setSlip({ title: "Sent", amount, who: labelOf(payee), hash });
     } catch (err) {
       record({ ok: false, title: "Send", detail: err instanceof Error ? err.message : "The payment did not go through.", hashes });
     } finally {
@@ -581,10 +583,7 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
 
   function onSendYou(payee: string, amount: number, noteText: string) {
     if (live) {
-      void liveSend("Send money", (pc, wc) => payAsOwnerOnVault(pc, wc, asAddress(payee), wholeToBase(amount), noteText), {
-        amount,
-        who: labelOf(payee),
-      });
+      void payOnChain(payee, amount, noteText);
       return;
     }
     apply(sendAsYou(ledger, { payee, amount, memo: noteText }, at()));
@@ -1063,14 +1062,6 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
                 <TokenIcon className="size-4" />
               </button>
             </div>
-            {isConnected && !paidOnce && (walletTusd ?? 0n) >= 1_000_000n ? (
-              <div className="mb-3">
-                <button type="button" className={`${primary} w-full`} disabled={busy} onClick={() => void payOnChain()}>
-                  Send 1
-                </button>
-                <p className="mt-2 text-xs text-muted">MetaMask asks for your vault, then the payment.</p>
-              </div>
-            ) : null}
             <div ref={threadRef} className="thread-scroll flex flex-1 flex-col gap-4 overflow-y-auto py-4">
               {thread.length === 0 ? (
                 <div className="flex flex-1 flex-col items-center justify-center px-2 text-center">
