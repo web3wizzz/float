@@ -970,10 +970,15 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
       <main className={`app-stage ${tab === "chat" ? "app-stage-chat" : ""}`}>
         {tab === "chat" ? (
           <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-baseline justify-between gap-3 py-2">
-              <p className="text-sm text-muted">{isConnected ? "In wallet" : "Free to spend"}</p>
-              <button type="button" className="press font-mono text-sm text-ink" onClick={() => setTab("home")}>
-                {isConnected ? (walletTusd == null ? "…" : `${formatBase(walletTusd)} tUSD8`) : `${formatTusd(available(ledger))} tUSD8`}
+            <div className="flex items-center justify-end py-2">
+              <button
+                type="button"
+                className="press flex items-center gap-1.5 font-mono text-sm text-ink"
+                aria-label={isConnected && walletTusd != null ? `${formatBase(walletTusd)} tUSD8 in wallet` : "Balance"}
+                onClick={() => setTab("home")}
+              >
+                <span>{isConnected ? (walletTusd == null ? "…" : formatBase(walletTusd)) : formatTusd(available(ledger))}</span>
+                <TokenIcon className="size-4" />
               </button>
             </div>
             <div ref={threadRef} className="thread-scroll flex flex-1 flex-col gap-4 overflow-y-auto py-4">
@@ -1889,9 +1894,9 @@ function ChainIcon() {
   );
 }
 
-function TokenIcon() {
+function TokenIcon({ className = "size-6" }: { className?: string }) {
   return (
-    <svg viewBox="0 0 32 32" className="size-6" role="img" aria-label="tUSD8">
+    <svg viewBox="0 0 32 32" className={className} role="img" aria-label="tUSD8">
       <circle cx="16" cy="16" r="16" fill="#2f5bff" />
       <path
         d="M16 7.2v2.1M16 22.7v2.1M12.2 12.4c.4-1.5 1.8-2.3 3.8-2.3 2.2 0 3.6 1 3.6 2.6 0 1.5-1 2.2-3.4 2.7l-1.2.3c-2.8.6-4.4 1.6-4.4 3.8 0 2 1.8 3.3 4.4 3.3 2.3 0 4-1 4.5-2.7"
