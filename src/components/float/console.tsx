@@ -3,7 +3,7 @@ import { format } from "date-fns";
 import { Activity, ArrowUp, ArrowUpRight, Bot, FileText, MessageSquare, Moon, Repeat, Settings, Sun, Wallet, X } from "lucide-react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { createConfig, http, useAccount, useConnect, usePublicClient, useSwitchChain, useWalletClient, WagmiProvider } from "wagmi";
+import { createConfig, http, useAccount, useConnect, usePublicClient, useSwitchChain, useWalletClient, WagmiProvider, type Connector } from "wagmi";
 import { injected } from "wagmi/connectors";
 import type { Address } from "viem";
 import { chainId, configured, explorerUrl, aevumTestnet, isHexAddress, rpcUrl, tusd8Decimals } from "@/lib/float/config";
@@ -217,7 +217,7 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
   const [moving, setMoving] = useState<string | null>(null);
   const [preparing, setPreparing] = useState(false);
   const [slip, setSlip] = useState<{ title: string; amount?: number; who?: string; hash?: string } | null>(null);
-  const { address: wallet, chainId: walletChain, connector, isConnected } = useAccount();
+  const { address: wallet, chainId: walletChain, connector, isConnected, status } = useAccount();
   const { connect, connectors, isPending } = useConnect();
   const { switchChainAsync } = useSwitchChain();
 
@@ -890,6 +890,25 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
           localStorage.setItem(NAME_KEY, next);
           setName(next);
           setNamed(true);
+        }}
+      />
+    );
+  }
+  if (status === "connecting" || status === "reconnecting") {
+    return (
+      <div className="welcome bg-paper text-ink">
+        <Mark size="lg" />
+      </div>
+    );
+  }
+  if (!isConnected) {
+    return (
+      <ConnectGate
+        pending={isPending}
+        connectors={connectors}
+        onChoose={chooseWallet}
+        onConnector={(next) => {
+          void connect({ connector: next, chainId });
         }}
       />
     );
@@ -2200,6 +2219,59 @@ function rel(ts: number, clock: number): string {
   const hours = Math.round(mins / 60);
   if (hours < 48) return `${hours}h`;
   return `${Math.round(hours / 24)}d`;
+}
+
+function ConnectGate({
+  pending,
+  connectors,
+  onChoose,
+  onConnector,
+}: {
+  pending: boolean;
+  connectors: readonly Connector[];
+  onChoose: (id: string) => void;
+  onConnector: (connector: Connector) => void;
+}) {
+  const extras = connectors.filter(
+    (connector) => connector.id !== "injected" && !WALLETS.some((item) => item.match.test(connector.name) || item.match.test(connector.id)),
+  );
+  return (
+    <div className="welcome bg-paper text-ink">
+      <div className="w-full max-w-md text-center">
+        <div className="mx-auto w-fit">
+          <Mark />
+        </div>
+        <h1 className="mt-6 font-display text-4xl font-medium tracking-display">Connect a wallet</h1>
+        <p className="mt-3 text-sm text-muted">Float reads the tUSD8 this wallet holds.</p>
+        <div className="mt-8 grid grid-cols-4 gap-2">
+          {WALLETS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              disabled={pending}
+              className="press flex min-h-24 flex-col items-center justify-center gap-2 rounded-2xl bg-surface px-1"
+              onClick={() => onChoose(item.id)}
+            >
+              <WalletGlyph id={item.id} />
+              <span className="text-xs text-ink">{item.name}</span>
+            </button>
+          ))}
+          {extras.map((connector) => (
+            <button
+              key={connector.uid}
+              type="button"
+              disabled={pending}
+              className="press flex min-h-24 flex-col items-center justify-center gap-2 rounded-2xl bg-surface px-1"
+              onClick={() => onConnector(connector)}
+            >
+              {connector.icon ? <img src={connector.icon} alt="" className="size-10" /> : <Wallet className="size-5" aria-hidden="true" />}
+              <span className="text-xs text-ink">{connector.name}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function Welcome({ onContinue }: { onContinue: (name: string) => void }) {
