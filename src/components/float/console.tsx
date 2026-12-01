@@ -155,6 +155,19 @@ function loadLedger(raw: string | null): Ledger {
   }
 }
 
+
+function friendlyError(raw: string | null): string | null {
+  if (!raw) return null;
+  if (/ContractReverted|execution reverted/i.test(raw)) {
+    return "Transaction failed. Check limits, ownership, or allowlist.";
+  }
+  if (/PayeeNotAllowed/i.test(raw)) return "Payee is not on the allowlist.";
+  if (/PerTxLimitExceeded|per-transaction/i.test(raw)) return "Exceeds per-payment limit.";
+  if (/DailyLimitExceeded|daily/i.test(raw)) return "Exceeds daily limit.";
+  if (/OnlyOwner|only the owner/i.test(raw)) return "Only the owner can do this.";
+  return raw;
+}
+
 function formatTusd(amount: number): string {
   return amount.toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
@@ -964,7 +977,10 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
 
       {note ? (
         <div className="border-b border-line bg-surface">
-          <p className="mx-auto max-w-3xl px-4 py-2 text-sm text-ink">{note}</p>
+          <div className="mx-auto flex max-w-3xl items-center justify-between gap-4 px-4 py-2">
+            <p className="text-sm text-ink">{friendlyError(note)}</p>
+            <button type="button" className="text-muted hover:text-ink" onClick={() => setNote(null)} aria-label="Dismiss">×</button>
+          </div>
         </div>
       ) : null}
 
@@ -1525,7 +1541,7 @@ export function Console({ surface = "app" }: { surface?: "app" | "tour" }) {
                     <Face name={item.title} />
                     <div className="min-w-0">
                     <p className={`text-sm ${item.ok ? "text-ink" : "text-stamp"}`}>{item.title}</p>
-                    {item.hashes.length === 0 ? <p className="mt-1 text-sm text-muted">{item.detail}</p> : null}
+                    {item.hashes.length === 0 ? <p className="mt-1 text-sm text-muted">{friendlyError(item.detail)}</p> : null}
                     {item.hashes.map((hash) => (
                       <a key={hash} className="mt-1 block truncate font-mono text-xs text-seal" href={`${explorerUrl}/tx/${hash}`} target="_blank" rel="noreferrer">
                         {hash}
